@@ -13,6 +13,9 @@
 #import <mach-o/dyld.h>
 #import <mach-o/nlist.h>
 #import <mach-o/loader.h>
+#import <dispatch/dispatch.h>
+#import <math.h>
+#import <stdlib.h>
 #import <string.h>
 
 // ============================================================
@@ -324,8 +327,6 @@ static BOOL panelOpenFlag = NO;
         if (bestPrio < 999) {
             self.lastTarget = best;
             self.hasTarget = YES;
-        } else {
-            // fallback: nếu không match gì -> vẫn bấm QUAY nếu quá 5s không update
         }
         self.busy = NO;
     });
@@ -360,8 +361,9 @@ static UIImage *makeFabIcon(CGFloat sz) {
         CGFloat cols[] = { 0.82,0.56,0.28,1, 0.55,0.32,0.14,1 };
         CGGradientRef gr = CGGradientCreateWithColorComponents(cs, cols, NULL, 2);
         [[UIBezierPath bezierPathWithOvalInRect:inner] addClip];
-        CGContextDrawLinearGradient(c, gr, CGPointMake(inner.minX, inner.minY),
-                                    CGPointMake(inner.minX, inner.maxY), 0);
+        CGContextDrawLinearGradient(c, gr,
+                                    CGPointMake(CGRectGetMinX(inner), CGRectGetMinY(inner)),
+                                    CGPointMake(CGRectGetMinX(inner), CGRectGetMaxY(inner)), 0);
         CGGradientRelease(gr); CGColorSpaceRelease(cs);
         CGFloat cx = sz / 2, cy = sz / 2 + 1, w = sz * 0.42, h = sz * 0.30;
         UIBezierPath *cr = [UIBezierPath bezierPath];
@@ -647,7 +649,6 @@ static UIImage *makeFabIcon(CGFloat sz) {
             [bu setTitleColor:sel ? cCream() : cInk() forState:UIControlStateNormal];
         }
     }
-    // sync slider
     for (UIView *v in inner.subviews) {
         if ([v isKindOfClass:[UISlider class]]) ((UISlider *)v).value = log10f(gSpeed);
     }
