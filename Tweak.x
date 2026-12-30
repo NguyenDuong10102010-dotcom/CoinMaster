@@ -6,11 +6,10 @@
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
+#import <dlfcn.h>
 #import <math.h>
 
 static NSString *const kSpeed = @"cmspeed.speed";
-static NSString *const kFabX  = @"cmspeed.fabx";
-static NSString *const kFabY  = @"cmspeed.faby";
 
 static float gSpeed = 3.0f;
 static void (*gOrigAdd)(id, SEL, CAAnimation *, NSString *);
@@ -31,6 +30,20 @@ static void hookAdd(CALayer *self, SEL _cmd, CAAnimation *anim, NSString *key) {
 static void installHook(void) {
     Method m = class_getInstanceMethod(CALayer.class, @selector(addAnimation:forKey:));
     if (m) gOrigAdd = (void *)method_setImplementation(m, (IMP)hookAdd);
+}
+
+// Tang toc phan game Unity qua API il2cpp (goi tren main thread)
+static void applyUnitySpeed(void) {
+    static void (*setScale)(float);
+    static BOOL changed;
+    if (!setScale) {
+        void *(*resolve)(const char *) = (void *(*)(const char *))dlsym(RTLD_DEFAULT, "il2cpp_resolve_icall");
+        if (!resolve) return;   // Unity chua nap xong, thu lai sau
+        setScale = (void (*)(float))resolve("UnityEngine.Time::set_timeScale(System.Single)");
+        if (!setScale) return;
+    }
+    if (gSpeed > 1) { setScale(fminf(gSpeed, 100)); changed = YES; }   // Unity toi da 100
+    else if (changed) { setScale(1); changed = NO; }
 }
 
 static UIWindow *keyWindow(void) {
@@ -650,8 +663,8 @@ static UIImage *art(void) {
     return img;
 }
 
-@interface CMMenu : NSObject
-@property (nonatomic, strong) UIButton *fab;
+@interface CMMenu : NSObject <UIGestureRecognizerDelegate>
+@property (nonatomic, strong) UILongPressGestureRecognizer *hold;
 @property (nonatomic, strong) UIControl *dim;
 @property (nonatomic, strong) UILabel *value;
 @property (nonatomic, strong) UISlider *slider;
@@ -666,54 +679,30 @@ static UIImage *art(void) {
     return s;
 }
 
+// Khong co nut noi: giu goc tren ben phai (nut 3 gach) de mo
 - (void)attach {
     UIWindow *w = keyWindow();
     if (!w) return;
-    if (!self.fab) [self buildFab:w];
-    if (self.fab.superview != w) [w addSubview:self.fab];
-    [w bringSubviewToFront:self.fab];
-    [self clampFab];
-}
-
-- (void)buildFab:(UIWindow *)w {
-    UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
-    b.bounds = CGRectMake(0, 0, 56, 56);
-    [b setImage:art() forState:UIControlStateNormal];
-    b.imageView.contentMode = UIViewContentModeScaleAspectFill;
-    b.layer.cornerRadius = 28;
-    b.layer.borderWidth = 2;
-    b.layer.borderColor = UIColor.whiteColor.CGColor;
-    b.clipsToBounds = YES;
-    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
-    b.center = [d objectForKey:kFabX]
-        ? CGPointMake([d floatForKey:kFabX], [d floatForKey:kFabY])
-        : CGPointMake(w.bounds.size.width - 40, w.bounds.size.height * 0.55);
-    [b addTarget:self action:@selector(open) forControlEvents:UIControlEventTouchUpInside];
-    [b addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(drag:)]];
-    self.fab = b;
-}
-
-- (void)clampFab {
-    UIView *v = self.fab.superview;
-    if (!v) return;
-    CGRect r = UIEdgeInsetsInsetRect(v.bounds, v.safeAreaInsets);
-    r = CGRectInset(r, 30, 30);
-    CGPoint c = self.fab.center;
-    c.x = MIN(MAX(c.x, CGRectGetMinX(r)), CGRectGetMaxX(r));
-    c.y = MIN(MAX(c.y, CGRectGetMinY(r)), CGRectGetMaxY(r));
-    self.fab.center = c;
-}
-
-- (void)drag:(UIPanGestureRecognizer *)g {
-    CGPoint t = [g translationInView:self.fab.superview];
-    self.fab.center = CGPointMake(self.fab.center.x + t.x, self.fab.center.y + t.y);
-    [g setTranslation:CGPointZero inView:self.fab.superview];
-    [self clampFab];
-    if (g.state == UIGestureRecognizerStateEnded) {
-        NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
-        [d setFloat:self.fab.center.x forKey:kFabX];
-        [d setFloat:self.fab.center.y forKey:kFabY];
+    if (!self.hold) {
+        self.hold = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(held:)];
+        self.hold.minimumPressDuration = 0.8;
+        self.hold.delegate = self;
     }
+    if (self.hold.view != w) [w addGestureRecognizer:self.hold];
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldReceiveTouch:(UITouch *)t {
+    UIView *w = g.view;
+    CGPoint p = [t locationInView:w];
+    return !self.dim && p.x > w.bounds.size.width - 90 && p.y < w.safeAreaInsets.top + 90;
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)o {
+    return YES;
+}
+
+- (void)held:(UILongPressGestureRecognizer *)g {
+    if (g.state == UIGestureRecognizerStateBegan) [self open];
 }
 
 - (void)open {
@@ -726,57 +715,50 @@ static UIImage *art(void) {
     [dim addTarget:self action:@selector(close) forControlEvents:UIControlEventTouchUpInside];
 
     CGFloat pw = MIN(w.bounds.size.width - 40, 320);
-    CGFloat ph = 380;
+    CGFloat ph = 240;
     UIView *panel = [[UIView alloc] initWithFrame:CGRectMake(0, 0, pw, ph)];
     panel.center = CGPointMake(CGRectGetMidX(w.bounds), CGRectGetMidY(w.bounds));
     panel.autoresizingMask = UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin |
                              UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin;
     panel.layer.cornerRadius = 20;
-    panel.layer.borderWidth = 1.5;
-    panel.layer.borderColor = [UIColor colorWithRed:0.55 green:0.35 blue:1 alpha:1].CGColor;
+    panel.layer.borderWidth = 5;
+    panel.layer.borderColor = [UIColor colorWithRed:0.66 green:0.45 blue:0.33 alpha:1].CGColor;
     panel.clipsToBounds = YES;
 
-    UIImageView *bg = [[UIImageView alloc] initWithFrame:panel.bounds];
-    bg.image = art();
-    bg.contentMode = UIViewContentModeScaleAspectFill;
-    [panel addSubview:bg];
-
-    CAGradientLayer *shade = [CAGradientLayer layer];
-    shade.frame = panel.bounds;
-    shade.colors = @[(id)UIColor.clearColor.CGColor, (id)[UIColor colorWithWhite:0 alpha:0.92].CGColor];
-    shade.locations = @[@0.35, @0.68];
-    [panel.layer addSublayer:shade];
+    panel.backgroundColor = [UIColor colorWithRed:0.97 green:0.85 blue:0.70 alpha:1];
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 12, pw - 32, 22)];
     title.text = @"CoinZypain";
-    title.textColor = UIColor.whiteColor;
+    title.textColor = [UIColor colorWithRed:0.58 green:0.28 blue:0.27 alpha:1];
     title.font = [UIFont systemFontOfSize:18 weight:UIFontWeightHeavy];
 
-    UILabel *name = [[UILabel alloc] initWithFrame:CGRectMake(16, 190, 80, 40)];
+    UILabel *name = [[UILabel alloc] initWithFrame:CGRectMake(16, 50, 80, 40)];
     name.text = @"Speed";
-    name.textColor = UIColor.whiteColor;
+    name.textColor = [UIColor colorWithRed:0.58 green:0.28 blue:0.27 alpha:1];
     name.font = [UIFont systemFontOfSize:17 weight:UIFontWeightBold];
 
-    UILabel *value = [[UILabel alloc] initWithFrame:CGRectMake(pw - 156, 190, 140, 40)];
+    UILabel *value = [[UILabel alloc] initWithFrame:CGRectMake(pw - 156, 50, 140, 40)];
     value.textAlignment = NSTextAlignmentRight;
-    value.textColor = UIColor.whiteColor;
+    value.textColor = [UIColor colorWithRed:0.58 green:0.28 blue:0.27 alpha:1];
     value.font = [UIFont monospacedDigitSystemFontOfSize:36 weight:UIFontWeightHeavy];
 
     UISegmentedControl *seg = [[UISegmentedControl alloc] initWithItems:@[@"x1", @"x3", @"x10", @"x100"]];
-    seg.frame = CGRectMake(16, 238, pw - 32, 32);
-    seg.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+    seg.frame = CGRectMake(16, 98, pw - 32, 32);
+    seg.overrideUserInterfaceStyle = UIUserInterfaceStyleLight;
     [seg addTarget:self action:@selector(preset:) forControlEvents:UIControlEventValueChanged];
 
-    UISlider *s = [[UISlider alloc] initWithFrame:CGRectMake(16, 282, pw - 32, 30)];
+    UISlider *s = [[UISlider alloc] initWithFrame:CGRectMake(16, 142, pw - 32, 30)];
     s.maximumValue = 3;   // thang log: 10^0 .. 10^3
-    s.minimumTrackTintColor = UIColor.whiteColor;
+    s.minimumTrackTintColor = [UIColor colorWithRed:0.91 green:0.45 blue:0.16 alpha:1];
     [s addTarget:self action:@selector(slide:) forControlEvents:UIControlEventValueChanged];
     [s addTarget:self action:@selector(save) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
 
     UIButton *done = [UIButton buttonWithType:UIButtonTypeSystem];
-    done.frame = CGRectMake(16, 326, pw - 32, 36);
+    done.frame = CGRectMake(16, 186, pw - 32, 36);
     [done setTitle:@"Đóng" forState:UIControlStateNormal];
     done.tintColor = UIColor.whiteColor;
+    done.backgroundColor = [UIColor colorWithRed:0.58 green:0.28 blue:0.27 alpha:1];
+    done.layer.cornerRadius = 12;
     [done addTarget:self action:@selector(close) forControlEvents:UIControlEventTouchUpInside];
 
     for (UIView *v in @[title, name, value, seg, s, done]) [panel addSubview:v];
@@ -859,6 +841,12 @@ static void cmInit(void) {
         NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
         if ([d objectForKey:kSpeed]) gSpeed = clampSpeed([d floatForKey:kSpeed]);
         installHook();
+        // Game co the tu dat lai timeScale nen ap dung dinh ky
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t) {
+                if (UIApplication.sharedApplication.applicationState == UIApplicationStateActive) applyUnitySpeed();
+            }];
+        });
         // Theo su kien thay vi polling moi 300ms
         for (NSString *n in @[UIApplicationDidBecomeActiveNotification, UIWindowDidBecomeKeyNotification]) {
             [NSNotificationCenter.defaultCenter addObserverForName:n object:nil queue:NSOperationQueue.mainQueue
