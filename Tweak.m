@@ -152,7 +152,7 @@ static BOOL gShareRun, gShareStop;
 static void NDShareBegin(void); static void NDCodesOpen(void);
 static IMP o_shareCode, o_shareImg, o_savePlist;
 static NSArray *gPendImgs, *gPendCodes;
-static NSDictionary *gPinMap; static NSSet *gPinSkip; static BOOL gPause3D;
+static NSDictionary *gPinMap; static NSSet *gPinSkip; static BOOL gPause3D, gAsk;
 static NSMutableDictionary *gPinLast;
 static NSString *HistPath(void) {
     NSString *doc = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
@@ -417,6 +417,12 @@ static id h_setup(id self, SEL _cmd, id image, unsigned long long num, long long
     return ret;
 }
 static IMP o_pm1, o_pm2, o_oneTime, o_impConf;
+// bảng "Lớp ..." (Biên tập / Thay nội dung / Xoá) tự bật lúc đang nhập làm tool đứng: không cho mở
+static IMP o_lmenu;
+static void h_lmenu(id self, SEL _cmd, unsigned long long n, BOOL isNew) {
+    if (gAsk || (gBulk && !gPause3D)) { Log([NSString stringWithFormat:@"[bulk] chặn bảng tuỳ chọn lớp %llu", n + 1]); return; }
+    ((void (*)(id, SEL, unsigned long long, BOOL))o_lmenu)(self, _cmd, n, isNew);
+}
 static void h_pm1(id self, SEL _cmd, id a, id b) { if (gBulk) { Log([NSString stringWithFormat:@"[bulk] chặn showPopupMessage: %@", Desc(a)]); return; } ((void (*)(id, SEL, id, id))o_pm1)(self, _cmd, a, b); }
 static void h_pm2(id self, SEL _cmd, id a, id b) { if (gBulk) { Log([NSString stringWithFormat:@"[bulk] chặn showPopupMessage: %@", Desc(a)]); return; } ((void (*)(id, SEL, id, id))o_pm2)(self, _cmd, a, b); }
 static void h_oneTime(id self, SEL _cmd) { if (gBulk) { Log(@"[bulk] chặn popup hướng dẫn"); return; } ((void (*)(id, SEL))o_oneTime)(self, _cmd); }
@@ -711,6 +717,7 @@ static void InstallQRRecorder(void) {
     HookQR("MultiLayerWizEffectVC", @"importNewPreset:keyFrameAction:qrDurationInFrames:", "v40@0:8@16@24q32", (IMP)h_new, &o_new);
     HookQR("MultiLayerWizEffectVC", @"startImport:", "v24@0:8@16", (IMP)h_start, &o_start);
     HookQR("Video_Star.AssetPickerNavigationController", @"initWithContext:validQRCheck:pickedQR:", "@40@0:8@16@?24@?32", (IMP)h_apInit, &o_apInit);
+    HookQR("MultiLayerWizEffectVC", @"showLayerActionMenu:newLayer:", "v28@0:8Q16B24", (IMP)h_lmenu, &o_lmenu);
     HookQR("MultiLayerWizEffectVC", @"showPopupMessage:fromButton:", "v32@0:8@16@24", (IMP)h_pm1, &o_pm1);
     HookQR("VideoReviewEditVC", @"showPopupMessage:fromButton:", "v32@0:8@16@24", (IMP)h_pm2, &o_pm2);
     HookQR("VideoReviewEditVC", @"exportProgress:", "v20@0:8f16", (IMP)h_ex0, &o_ex0);
@@ -3880,10 +3887,10 @@ static void NDAskOne(NSArray *layers, NSUInteger i, BOOL text, long long scene, 
 static void NDAutoAsk(NSArray *layers, BOOL text, long long scene, id wiz, void (^done)(void)) {
     NDHook3D();
     Log([NSString stringWithFormat:@"[%@] Scene %lld: layer %@", text ? @"chữ" : @"3d", scene + 1, [layers componentsJoinedByString:@","]]);
-    gPause3D = YES;   // tool không tự bấm popup trong lúc bạn chọn
+    gPause3D = YES; gAsk = YES;   // tool không tự bấm popup trong lúc bạn chọn
     SetProg(nil); if (gBulk) { CoverShow(NO); [UIView setAnimationsEnabled:YES]; }
     NDAskOne(layers, 0, text, scene, wiz, ^{
-        gPause3D = NO; if (gBulk) { CoverShow(YES); if (kFastNoAnim) [UIView setAnimationsEnabled:NO]; }
+        gPause3D = NO; gAsk = NO; if (gBulk) { CoverShow(YES); if (kFastNoAnim) [UIView setAnimationsEnabled:NO]; }
         done();
     });
 }
@@ -4296,7 +4303,7 @@ static void NDShareStep(id rev, NSArray *scenes, NSUInteger i, NSUInteger ok, NS
     if (i >= scenes.count || gShareStop) { NDShareEnd(ok, fails); return; }
     if (ok == 0 && fails.count >= 3) { [fails addObject:@"Dừng sớm: 3 Scene đầu đều lỗi. Mở Nhật ký, chép các dòng [cờ đỏ] và [lấy code] gửi cho mình."]; NDShareEnd(ok, fails); return; }
     long long scene = [scenes[i] longLongValue];
-    NDShareBar([NSString stringWithFormat:@"v5.80 · Scene %lld · %lu/%lu", scene + 1, (unsigned long)i + 1, (unsigned long)scenes.count]);
+    NDShareBar([NSString stringWithFormat:@"v5.80.1 · Scene %lld · %lu/%lu", scene + 1, (unsigned long)i + 1, (unsigned long)scenes.count]);
     GoToScene(rev, scene, 0, ^(BOOL a) {
         if (!a) { [fails addObject:[NSString stringWithFormat:@"Không chuyển được tới Scene %lld.", scene + 1]]; NDShareEnd(ok, fails); return; }
         OpenWiz(rev, ^(id wiz) {
