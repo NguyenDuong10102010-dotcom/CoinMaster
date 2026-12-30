@@ -1,5 +1,5 @@
 // CoinMasterSpeed.dylib - Speed 1x-1000x + Auto-play (AFK bot) cho Coin Master
-// UI tích hợp phong cách game. Touch simulation qua IOHIDEvent.
+// Fixed: fishhook chỉ rebind ảnh .app/ + vm_protect trước khi ghi __DATA_CONST
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
@@ -9,11 +9,14 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <dlfcn.h>
+#import <mach/mach.h>
 #import <mach/mach_time.h>
 #import <mach-o/dyld.h>
 #import <mach-o/nlist.h>
 #import <mach-o/loader.h>
 #import <dispatch/dispatch.h>
+#import <sys/mman.h>
+#import <unistd.h>
 #import <math.h>
 #import <stdlib.h>
 #import <string.h>
@@ -29,6 +32,8 @@ static void loadPrefs(void) {
     NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
     if ([d objectForKey:@"cmspeed.speed"]) gSpeed = [d floatForKey:@"cmspeed.speed"];
     if ([d objectForKey:@"cmspeed.timewarp"]) gTimeWarp = [d boolForKey:@"cmspeed.timewarp"];
+    if (gSpeed < 1.0f) gSpeed = 1.0f;
+    if (gSpeed > 1000.0f) gSpeed = 1000.0f;
 }
 static void savePrefs(void) {
     NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
@@ -38,27 +43,53 @@ static void savePrefs(void) {
 }
 
 // ============================================================
-// [2] TIME WARP (mach_absolute_time) — fishhook-lite
+// [2] FISHHOOK-LITE — chỉ rebind ảnh nằm trong .app/
 // ============================================================
 static const struct mach_header_64 *g_own_hdr;
+
+static void makeWritable(void *addr, size_t len) {
+    uintptr_t ps = (uintptr_t)getpagesize();
+    uintptr_t start = (uintptr_t)addr & ~(ps - 1);
+    uintptr_t end = ((uintptr_t)addr + len + ps - 1) & ~(ps - 1);
+    kern_return_t kr = vm_protect(mach_task_self(), start, end - start, false,
+                                  VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+    if (kr != KERN_SUCCESS) {
+        mprotect((void *)start, end - start, PROT_READ | PROT_WRITE);
+    }
+}
+
 static void rebind_section(const struct section_64 *sec, intptr_t slide,
                            const struct nlist_64 *syms, const char *strs,
-                           const uint32_t *ind, const char *name, void *repl, void **orig) {
+                           const struct symtab_command *st,
+                           const uint32_t *ind, const char *name, void *repl,
+                           void **orig, BOOL needWritable) {
     const uint32_t *isym = ind + sec->reserved1;
     void **bind = (void **)((uintptr_t)slide + sec->addr);
     size_t cnt = sec->size / sizeof(void *);
     for (size_t i = 0; i < cnt; i++) {
         uint32_t si = isym[i];
-        if (si == INDIRECT_SYMBOL_ABS || si == INDIRECT_SYMBOL_LOCAL) continue;
-        const char *nm = strs + syms[si].n_un.n_strx;
+        if (si == INDIRECT_SYMBOL_ABS || si == INDIRECT_SYMBOL_LOCAL ||
+            si == (INDIRECT_SYMBOL_LOCAL | INDIRECT_SYMBOL_ABS)) continue;
+        if (si >= st->nsyms) continue;
+        uint32_t strx = syms[si].n_un.n_strx;
+        if (strx >= st->strsize) continue;
+        const char *nm = strs + strx;
         if (nm[0] != '_' || strcmp(nm + 1, name)) continue;
         if (bind[i] == repl) continue;
         if (orig && !*orig) *orig = bind[i];
+        if (needWritable) makeWritable(&bind[i], sizeof(void *));
         bind[i] = repl;
     }
 }
-static void rebind_image(const struct mach_header *h, intptr_t slide, const char *name, void *repl, void **orig) {
+
+static void rebind_image(const struct mach_header *h, intptr_t slide,
+                         const char *name, void *repl, void **orig) {
     if (!h || h->magic != MH_MAGIC_64 || (const void *)h == (const void *)g_own_hdr) return;
+
+    // CHỈ đụng tới app binary và framework nhúng trong .app/
+    Dl_info di;
+    if (!dladdr((const void *)h, &di) || !di.dli_fname || !strstr(di.dli_fname, ".app/")) return;
+
     const struct mach_header_64 *mh = (const struct mach_header_64 *)h;
     const struct segment_command_64 *link = NULL;
     const struct symtab_command *st = NULL;
@@ -74,56 +105,87 @@ static void rebind_image(const struct mach_header *h, intptr_t slide, const char
         cur += lc->cmdsize;
     }
     if (!link || !st || !ds || !ds->nindirectsyms) return;
+
     uintptr_t base = (uintptr_t)slide + link->vmaddr - link->fileoff;
     const struct nlist_64 *syms = (const void *)(base + st->symoff);
     const char *strs = (const char *)(base + st->stroff);
     const uint32_t *ind = (const void *)(base + ds->indirectsymoff);
+
     cur = (uintptr_t)(mh + 1);
     for (uint32_t i = 0; i < mh->ncmds; i++) {
         const struct load_command *lc = (const void *)cur;
         if (lc->cmd == LC_SEGMENT_64) {
             const struct segment_command_64 *s = (const void *)lc;
-            if (!strcmp(s->segname, "__DATA") || !strcmp(s->segname, "__DATA_CONST")) {
+            BOOL isData = !strcmp(s->segname, "__DATA");
+            BOOL isConst = !strcmp(s->segname, "__DATA_CONST") ||
+                           !strcmp(s->segname, "__AUTH_CONST");
+            if (isData || isConst) {
                 const struct section_64 *sec = (const void *)(s + 1);
                 for (uint32_t j = 0; j < s->nsects; j++, sec++) {
                     uint32_t t = sec->flags & SECTION_TYPE;
                     if (t == S_LAZY_SYMBOL_POINTERS || t == S_NON_LAZY_SYMBOL_POINTERS)
-                        rebind_section(sec, slide, syms, strs, ind, name, repl, orig);
+                        rebind_section(sec, slide, syms, strs, st, ind,
+                                       name, repl, orig, isConst);
                 }
             }
         }
         cur += lc->cmdsize;
     }
 }
+
 static void rebind_all(const char *name, void *repl, void **orig) {
     Dl_info di;
     if (dladdr((void *)&rebind_all, &di)) g_own_hdr = (const void *)di.dli_fbase;
     uint32_t cnt = _dyld_image_count();
-    for (uint32_t i = 0; i < cnt; i++)
-        rebind_image(_dyld_get_image_header(i), _dyld_get_image_vmaddr_slide(i), name, repl, orig);
+    for (uint32_t i = 0; i < cnt; i++) {
+        rebind_image(_dyld_get_image_header(i), _dyld_get_image_vmaddr_slide(i),
+                     name, repl, orig);
+    }
 }
 
+// ============================================================
+// [3] TIME WARP
+// ============================================================
 static uint64_t (*o_mat)(void);
 static uint64_t h_mat(void) {
-    if (!o_mat) return 0;
+    if (!o_mat) return mach_absolute_time();
     static uint64_t base_real = 0, base_scaled = 0;
     static float base_speed = 1.0f;
     uint64_t real = o_mat();
     if (base_real == 0) { base_real = real; base_scaled = real; base_speed = gSpeed; }
     if (!gTimeWarp) {
-        base_scaled += (uint64_t)((real - base_real) * base_speed);
+        base_scaled += (uint64_t)((double)(real - base_real) * (double)base_speed);
         base_real = real; base_speed = gSpeed;
         return real;
     }
     if (fabsf(base_speed - gSpeed) > 0.01f) {
-        base_scaled += (uint64_t)((real - base_real) * base_speed);
+        base_scaled += (uint64_t)((double)(real - base_real) * (double)base_speed);
         base_real = real; base_speed = gSpeed;
     }
-    return base_scaled + (uint64_t)((real - base_real) * gSpeed);
+    return base_scaled + (uint64_t)((double)(real - base_real) * (double)gSpeed);
+}
+
+static double (*o_cmt)(void);
+static double h_cmt(void) {
+    if (!o_cmt) return CACurrentMediaTime();
+    static double base_real = 0, base_scaled = 0;
+    static float base_speed = 1.0f;
+    double real = o_cmt();
+    if (base_real == 0) { base_real = real; base_scaled = real; base_speed = gSpeed; }
+    if (!gTimeWarp) {
+        base_scaled += (real - base_real) * (double)base_speed;
+        base_real = real; base_speed = gSpeed;
+        return real;
+    }
+    if (fabsf(base_speed - gSpeed) > 0.01f) {
+        base_scaled += (real - base_real) * (double)base_speed;
+        base_real = real; base_speed = gSpeed;
+    }
+    return base_scaled + (real - base_real) * (double)gSpeed;
 }
 
 // ============================================================
-// [3] UI KIT SPEED HOOKS
+// [4] UI KIT SPEED HOOKS
 // ============================================================
 static IMP o_dl, o_uivA, o_ctA, o_clAdd;
 static CADisplayLink *h_dl(Class self, SEL _cmd, id t, SEL s) {
@@ -144,7 +206,7 @@ static void h_clAdd(CALayer *self, SEL _cmd, CAAnimation *an, NSString *k) {
 }
 
 // ============================================================
-// [4] TOUCH SIM (IOHIDEvent)
+// [5] TOUCH SIM (IOHIDEvent)
 // ============================================================
 typedef struct __IOHIDEvent *IOHIDEventRef;
 typedef struct __IOHIDEventSystemClient *IOHIDEventSystemClientRef;
@@ -197,7 +259,7 @@ static void tapAt(CGPoint p) {
 }
 
 // ============================================================
-// [5] MÀU GAME
+// [6] MÀU GAME
 // ============================================================
 static UIColor *cDark (void) { return [UIColor colorWithRed:0.29 green:0.17 blue:0.06 alpha:1]; }
 static UIColor *cWood (void) { return [UIColor colorWithRed:0.65 green:0.42 blue:0.22 alpha:1]; }
@@ -207,7 +269,7 @@ static UIColor *cRed  (void) { return [UIColor colorWithRed:0.83 green:0.20 blue
 static UIColor *cInk  (void) { return [UIColor colorWithRed:0.35 green:0.20 blue:0.08 alpha:1]; }
 
 // ============================================================
-// [6] AUTO-PLAY BOT
+// [7] AUTO-PLAY BOT
 // ============================================================
 static NSString *foldText(NSString *s) {
     if (!s) return @"";
@@ -334,7 +396,7 @@ static BOOL panelOpenFlag = NO;
 @end
 
 // ============================================================
-// [7] UI
+// [8] UI
 // ============================================================
 static UIButton *gFab;
 static UIView *gOverlay;
@@ -673,7 +735,7 @@ static UIImage *makeFabIcon(CGFloat sz) {
 @end
 
 // ============================================================
-// [8] KHỞI ĐỘNG
+// [9] KHỞI ĐỘNG
 // ============================================================
 static void scheduleUIInstall(void) {
     UIWindow *w = nil;
@@ -693,19 +755,29 @@ static void init_speed_hack(void) {
     loadPrefs();
     NSLog(@"[CMSpeed] loaded — speed=%.1fx, tw=%d", gSpeed, (int)gTimeWarp);
 
-    Method m;
-    if ((m = class_getClassMethod([CADisplayLink class], @selector(displayLinkWithTarget:selector:))))
-        o_dl = method_setImplementation(m, (IMP)h_dl);
-    if ((m = class_getClassMethod([UIView class], @selector(animateWithDuration:animations:completion:))))
-        o_uivA = method_setImplementation(m, (IMP)h_uivA);
-    if ((m = class_getClassMethod([CATransaction class], @selector(setAnimationDuration:))))
-        o_ctA = method_setImplementation(m, (IMP)h_ctA);
-    if ((m = class_getInstanceMethod([CALayer class], @selector(addAnimation:forKey:))))
-        o_clAdd = method_setImplementation(m, (IMP)h_clAdd);
+    Class c;
+    if ((c = objc_getClass("CADisplayLink"))) {
+        Method m = class_getClassMethod(c, @selector(displayLinkWithTarget:selector:));
+        if (m) o_dl = method_setImplementation(m, (IMP)h_dl);
+    }
+    if ((c = objc_getClass("UIView"))) {
+        Method m = class_getClassMethod(c, @selector(animateWithDuration:animations:completion:));
+        if (m) o_uivA = method_setImplementation(m, (IMP)h_uivA);
+    }
+    if ((c = objc_getClass("CATransaction"))) {
+        Method m = class_getClassMethod(c, @selector(setAnimationDuration:));
+        if (m) o_ctA = method_setImplementation(m, (IMP)h_ctA);
+    }
+    if ((c = objc_getClass("CALayer"))) {
+        Method m = class_getInstanceMethod(c, @selector(addAnimation:forKey:));
+        if (m) o_clAdd = method_setImplementation(m, (IMP)h_clAdd);
+    }
 
+    // Chỉ rebind trong .app/ (CoinMaster + UnityFramework + frameworks nhúng)
     rebind_all("mach_absolute_time", (void *)h_mat, (void **)&o_mat);
+    rebind_all("CACurrentMediaTime", (void *)h_cmt, (void **)&o_cmt);
     if (!o_mat) o_mat = dlsym(RTLD_DEFAULT, "mach_absolute_time");
-    NSLog(@"[CMSpeed] timewarp: %s", o_mat ? "OK" : "FAIL");
+    NSLog(@"[CMSpeed] rebind: mat=%p cmt=%p", o_mat, o_cmt);
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC),
                    dispatch_get_main_queue(), ^{ scheduleUIInstall(); });
