@@ -17,7 +17,7 @@ jobs:
             -miphoneos-version-min=14.0 \
             -dynamiclib -fobjc-arc -O2 -w \
             -framework Foundation -framework UIKit -framework QuartzCore \
-            -framework CoreGraphics -framework AudioToolbox -framework Vision \
+            -framework CoreGraphics -framework Vision -framework AudioToolbox \
             -Wl,-undefined,dynamic_lookup \
             -install_name @rpath/CoinMasterSpeed.dylib \
             -x objective-c Tweak.x \
