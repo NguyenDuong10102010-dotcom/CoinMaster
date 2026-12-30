@@ -4,535 +4,459 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <Vision/Vision.h>
 #import <mach/mach_time.h>
-#import <pthread.h>
-#import <sched.h>
-#import <string.h>
-#import <math.h>
-#import <stdint.h>
-#import <stdbool.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
-
-// ===================== IOHID PRIVATE API =====================
-typedef struct __IOHIDEventSystemClient *IOHIDEventSystemClientRef;
-typedef struct __IOHIDEvent *IOHIDEventRef;
-extern IOHIDEventSystemClientRef IOHIDEventSystemClientCreate(CFAllocatorRef allocator);
-extern void IOHIDEventSystemClientDispatchEvent(IOHIDEventSystemClientRef client, IOHIDEventRef event);
-extern IOHIDEventRef IOHIDEventCreateDigitizerFingerEvent(
-    CFAllocatorRef a, uint64_t ts, uint32_t idx, uint32_t id, uint32_t mask,
-    double x, double y, double z, double p, double t, bool r, bool tt, uint32_t o);
-#define kIOHIDRange (1<<0)
-#define kIOHIDTouch (1<<1)
-#define kIOHIDPos   (1<<2)
+#import <stdlib.h>
+#import <string.h>
+#import <math.h>
+#import <pthread.h>
+#import <sched.h>
 
 static double rnd(double a, double b) {
     return a + (arc4random_uniform(100000) / 100000.0) * (b - a);
 }
 
+// ===================== RUNTIME IVAR HELPERS =====================
+static void setIvarObj(id obj, const char *name, id val) {
+    Ivar iv = class_getInstanceVariable([obj class], name);
+    if (iv) object_setIvar(obj, iv, val);
+}
+static void setIvarLong(id obj, const char *name, long long v) {
+    Ivar iv = class_getInstanceVariable([obj class], name);
+    if (!iv) return;
+    const char *t = ivar_getTypeEncoding(iv);
+    uint8_t *p = (uint8_t *)(__bridge void *)obj + ivar_getOffset(iv);
+    switch (t[0]) {
+        case 'q': case 'Q': *(long long *)p = v; break;
+        case 'i': case 'I': *(int *)p = (int)v; break;
+        case 's': case 'S': *(short *)p = (short)v; break;
+        case 'c': case 'C': case 'B': *(uint8_t *)p = (uint8_t)v; break;
+        case 'l': case 'L': *(long *)p = (long)v; break;
+        case 'f': *(float *)p = (float)v; break;
+        case 'd': *(double *)p = (double)v; break;
+        default: break;
+    }
+}
+static void setIvarPoint(id obj, const char *name, CGPoint pt) {
+    Ivar iv = class_getInstanceVariable([obj class], name);
+    if (!iv) return;
+    *(CGPoint *)((uint8_t *)(__bridge void *)obj + ivar_getOffset(iv)) = pt;
+}
+
+// ===================== TOUCH INJECT =====================
+static UIWindow *keyWin(void) {
+    for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
+        if (![s isKindOfClass:[UIWindowScene class]]) continue;
+        UIWindowScene *ws = (UIWindowScene *)s;
+        for (UIWindow *w in ws.windows)
+            if (w.isKeyWindow && w.windowLevel == UIWindowLevelNormal) return w;
+        if (ws.windows.count) return ws.windows.firstObject;
+    }
+    return UIApplication.sharedApplication.windows.firstObject;
+}
+
+static void onMain(void (^blk)(void)) {
+    if ([NSThread isMainThread]) blk();
+    else dispatch_sync(dispatch_get_main_queue(), blk);
+}
+
+static UITouch *makeTouch(UIWindow *win, UIView *view, CGPoint pt, UITouchPhase phase) {
+    UITouch *t = [[UITouch alloc] init];
+    setIvarObj(t, "_window", win);
+    setIvarObj(t, "_view", view);
+    setIvarPoint(t, "_locationInWindow", pt);
+    setIvarPoint(t, "_previousLocationInWindow", pt);
+    setIvarLong(t, "_phase", (long long)phase);
+    setIvarLong(t, "_tapCount", 1);
+    setIvarLong(t, "_pathIndex", 0);
+    setIvarLong(t, "_pathIdentity", 0);
+    setIvarLong(t, "_isTap", 1);
+    setIvarLong(t, "_isFirstTouchForView", 1);
+    setIvarLong(t, "_edgeType", 0);
+    setIvarLong(t, "_timestamp", (long long)([NSProcessInfo processInfo].systemUptime * 1e6));
+    return t;
+}
+
+static UIEvent *makeEvent(UITouch *touch) {
+    UIEvent *ev = [[UIEvent alloc] init];
+    SEL sa = NSSelectorFromString(@"_addTouch:forDelayedDelivery:");
+    if ([ev respondsToSelector:sa]) {
+        NSMethodSignature *sig = [ev methodSignatureForSelector:sa];
+        NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+        inv.target = ev; inv.selector = sa;
+        [inv setArgument:&touch atIndex:2];
+        BOOL d = NO; [inv setArgument:&d atIndex:3];
+        [inv invoke];
+    } else {
+        setIvarObj(ev, "_touches", [NSSet setWithObject:touch]);
+    }
+    return ev;
+}
+
+static void injectOne(CGPoint pt, BOOL down) {
+    UIWindow *win = keyWin();
+    if (!win) return;
+    UIView *view = [win hitTest:pt withEvent:nil] ?: win;
+    UITouch *t = makeTouch(win, view, pt, down ? UITouchPhaseBegan : UITouchPhaseEnded);
+    UIEvent *ev = makeEvent(t);
+    [UIApplication.sharedApplication sendEvent:ev];
+}
+
+static void doClick(CGPoint pt, double holdMs) {
+    onMain(^{ injectOne(pt, YES); });
+    usleep((useconds_t)(holdMs * 1000.0));
+    onMain(^{ injectOne(pt, NO); });
+}
+
 // ===================== DATA =====================
 @interface ACPoint : NSObject
 @property (nonatomic, assign) CGPoint position;
-@property (nonatomic, assign) BOOL enabled;
-+ (instancetype)pointWithCGPoint:(CGPoint)pt;
++ (instancetype)pt:(CGPoint)p;
 @end
 @implementation ACPoint
-+ (instancetype)pointWithCGPoint:(CGPoint)pt {
-    ACPoint *p = [ACPoint new]; p.position = pt; p.enabled = YES; return p;
-}
++ (instancetype)pt:(CGPoint)p { ACPoint *o = [ACPoint new]; o.position = p; return o; }
 @end
 
-// ===================== ENGINE =====================
-typedef NS_ENUM(NSInteger, ACDispatchMode) {
-    ACDispatchModeUIKit = 0,
-    ACDispatchModeIOHID = 1
-};
-
+// ===================== AUTO SPIN ENGINE =====================
 @interface ACEngine : NSObject {
-    IOHIDEventSystemClientRef _hidClient;
-    NSThread *_workerThread;
-    mach_timebase_info_data_t _tb;
-    uint64_t _idx;
+    NSThread *_thread;
     BOOL _running;
+    uint64_t _idx;
     uint64_t _sinceBreak;
 }
 @property (nonatomic, assign) double intervalMs;
-@property (nonatomic, assign) BOOL simultaneousMode;
-@property (nonatomic, assign) ACDispatchMode mode;
 @property (nonatomic, assign) BOOL humanize;
 @property (nonatomic, assign, readonly) BOOL isRunning;
 @property (nonatomic, assign) uint64_t totalClicks;
 @property (nonatomic, strong) NSMutableArray<ACPoint *> *points;
 + (instancetype)shared;
 - (void)addPoint:(CGPoint)pt;
-- (void)removePointAtIndex:(NSUInteger)i;
 - (void)clearPoints;
-- (void)togglePointAtIndex:(NSUInteger)i;
 - (void)start;
 - (void)stop;
-- (void)performOneClick:(CGPoint)basePt;
+- (void)clickOnce:(CGPoint)pt;
 @end
 
 @implementation ACEngine
-
 + (instancetype)shared {
-    static ACEngine *inst; static dispatch_once_t once;
-    dispatch_once(&once, ^{ inst = [ACEngine new]; });
-    return inst;
+    static ACEngine *i; static dispatch_once_t o;
+    dispatch_once(&o, ^{ i = [ACEngine new]; });
+    return i;
 }
-
 - (instancetype)init {
     self = [super init];
     if (self) {
-        _intervalMs = 120.0;
-        _simultaneousMode = NO;
-        _mode = ACDispatchModeUIKit;
+        _intervalMs = 150.0;
         _humanize = YES;
         _points = [NSMutableArray array];
-        _running = NO;
-        _totalClicks = 0;
-        _idx = 0;
-        _sinceBreak = 0;
-        mach_timebase_info(&_tb);
-        _hidClient = IOHIDEventSystemClientCreate(kCFAllocatorDefault);
-
-        NSArray *saved = [[NSUserDefaults standardUserDefaults] arrayForKey:@"ClkZypainPoints"];
-        for (NSString *s in saved) [_points addObject:[ACPoint pointWithCGPoint:CGPointFromString(s)]];
+        NSArray *saved = [[NSUserDefaults standardUserDefaults] arrayForKey:@"ClkZypainPts"];
+        for (NSString *s in saved) [_points addObject:[ACPoint pt:CGPointFromString(s)]];
         if (_points.count == 0) {
             CGSize sz = UIScreen.mainScreen.bounds.size;
-            [_points addObject:[ACPoint pointWithCGPoint:CGPointMake(sz.width * 0.5, sz.height * 0.78)]];
+            [_points addObject:[ACPoint pt:CGPointMake(sz.width*0.5, sz.height*0.88)]];
         }
     }
     return self;
 }
-
-- (void)savePoints {
+- (void)save {
     NSMutableArray *a = [NSMutableArray array];
-    for (ACPoint *p in self.points) [a addObject:NSStringFromCGPoint(p.position)];
-    [[NSUserDefaults standardUserDefaults] setObject:a forKey:@"ClkZypainPoints"];
+    for (ACPoint *p in _points) [a addObject:NSStringFromCGPoint(p.position)];
+    [[NSUserDefaults standardUserDefaults] setObject:a forKey:@"ClkZypainPts"];
     [[NSUserDefaults standardUserDefaults] synchronize];
 }
-- (void)addPoint:(CGPoint)pt { [self.points addObject:[ACPoint pointWithCGPoint:pt]]; [self savePoints]; }
-- (void)removePointAtIndex:(NSUInteger)i { if (i < self.points.count) { [self.points removeObjectAtIndex:i]; [self savePoints]; } }
-- (void)clearPoints { [self.points removeAllObjects]; [self savePoints]; }
-- (void)togglePointAtIndex:(NSUInteger)i { if (i < self.points.count) { self.points[i].enabled = !self.points[i].enabled; [self savePoints]; } }
+- (void)addPoint:(CGPoint)pt { [_points addObject:[ACPoint pt:pt]]; [self save]; }
+- (void)clearPoints { [_points removeAllObjects]; [self save]; }
 
-- (uint64_t)ns2mach:(uint64_t)ns { return (ns * _tb.denom) / _tb.numer; }
-
-- (UIWindow *)keyWin {
-    for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
-        if (![s isKindOfClass:[UIWindowScene class]]) continue;
-        UIWindowScene *ws = (UIWindowScene *)s;
-        for (UIWindow *w in ws.windows) if (w.isKeyWindow && w.windowLevel == UIWindowLevelNormal) return w;
-        if (ws.windows.count) return ws.windows.firstObject;
-    }
-    return UIApplication.sharedApplication.windows.firstObject;
-}
-
-- (UITouch *)makeTouch:(UIWindow *)win view:(UIView *)view pt:(CGPoint)pt phase:(UITouchPhase)phase {
-    UITouch *t = [[UITouch alloc] init];
-    SEL sw = NSSelectorFromString(@"setWindow:");
-    if ([t respondsToSelector:sw]) ((void(*)(id,SEL,id))objc_msgSend)(t, sw, win);
-    SEL sv = NSSelectorFromString(@"setView:");
-    if ([t respondsToSelector:sv]) ((void(*)(id,SEL,id))objc_msgSend)(t, sv, view);
-    SEL sl = NSSelectorFromString(@"_setLocationInWindow:resetPrevious:");
-    if ([t respondsToSelector:sl]) {
-        NSMethodSignature *sig = [t methodSignatureForSelector:sl];
-        NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
-        inv.target = t; inv.selector = sl;
-        CGPoint p = pt; BOOL r = YES;
-        [inv setArgument:&p atIndex:2]; [inv setArgument:&r atIndex:3];
-        [inv invoke];
-    }
-    [t setValue:@(phase) forKey:@"_phase"];
-    [t setValue:@(1) forKey:@"_tapCount"];
-    [t setValue:@([NSProcessInfo processInfo].systemUptime) forKey:@"_timestamp"];
-    [t setValue:@(0) forKey:@"_edgeType"];
-    return t;
-}
-
-- (UIEvent *)wrapTouch:(UITouch *)touch {
-    UIEvent *e = [[UIEvent alloc] init];
-    SEL sa = NSSelectorFromString(@"_addTouch:forDelayedDelivery:");
-    if ([e respondsToSelector:sa]) {
-        NSMethodSignature *sig = [e methodSignatureForSelector:sa];
-        NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
-        inv.target = e; inv.selector = sa;
-        [inv setArgument:&touch atIndex:2];
-        BOOL d = NO; [inv setArgument:&d atIndex:3];
-        [inv invoke];
-    }
-    return e;
-}
-
-- (void)sendUIKitTouch:(CGPoint)pt isDown:(BOOL)down {
-    dispatch_sync(dispatch_get_main_queue(), ^{
-        UIWindow *win = [self keyWin];
-        if (!win) return;
-        UIView *view = [win hitTest:pt withEvent:nil] ?: win;
-        UITouch *t = [self makeTouch:win view:view pt:pt phase:(down ? UITouchPhaseBegan : UITouchPhaseEnded)];
-        UIEvent *ev = [self wrapTouch:t];
-        SEL se = NSSelectorFromString(@"_sendEvent:");
-        if ([UIApplication.sharedApplication respondsToSelector:se]) {
-            ((void(*)(id,SEL,id))objc_msgSend)(UIApplication.sharedApplication, se, ev);
-        } else {
-            [win sendEvent:ev];
-        }
-    });
-}
-
-- (void)sendIOHID:(CGPoint)pt isDown:(BOOL)down {
-    if (!_hidClient) return;
-    CGSize sz = UIScreen.mainScreen.bounds.size;
-    uint64_t ts = mach_absolute_time();
-    IOHIDEventRef ev = IOHIDEventCreateDigitizerFingerEvent(
-        kCFAllocatorDefault, ts, 1, 2, kIOHIDRange|kIOHIDTouch|kIOHIDPos,
-        pt.x / sz.width, pt.y / sz.height, 0.0,
-        down ? 1.0 : 0.0, 0.0, down, down, 0);
-    if (ev) { IOHIDEventSystemClientDispatchEvent(_hidClient, ev); CFRelease(ev); }
-}
-
-- (void)performOneClick:(CGPoint)basePt {
-    CGPoint pt = basePt;
-    double holdMs = 90.0;
+- (void)clickOnce:(CGPoint)base {
+    CGPoint p = base;
+    double hold = 90.0;
     if (self.humanize) {
-        pt.x += rnd(-8.0, 8.0);
-        pt.y += rnd(-8.0, 8.0);
-        holdMs = rnd(65.0, 185.0);
+        p.x += rnd(-8, 8); p.y += rnd(-8, 8);
+        hold = rnd(65, 160);
     }
-    if (self.mode == ACDispatchModeUIKit) {
-        [self sendUIKitTouch:pt isDown:YES];
-        uint64_t wake = mach_absolute_time() + [self ns2mach:(uint64_t)(holdMs * 1e6)];
-        mach_wait_until(wake);
-        [self sendUIKitTouch:pt isDown:NO];
-    } else {
-        [self sendIOHID:pt isDown:YES];
-        uint64_t wake = mach_absolute_time() + [self ns2mach:(uint64_t)(holdMs * 1e6)];
-        mach_wait_until(wake);
-        [self sendIOHID:pt isDown:NO];
-    }
+    doClick(p, hold);
     _totalClicks++;
     _sinceBreak++;
 }
 
 - (void)worker {
-    pthread_setname_np("com.zypain.clk");
-    struct sched_param sp; memset(&sp, 0, sizeof(sp)); sp.sched_priority = 50;
+    pthread_setname_np("clkzypain");
+    struct sched_param sp; memset(&sp,0,sizeof(sp)); sp.sched_priority = 50;
     pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
-
-    uint64_t nextFire = mach_absolute_time();
     while (_running) {
         @autoreleasepool {
-            double baseMs = MAX(30.0, self.intervalMs);
-            if (!self.humanize) baseMs = MAX(0.5, self.intervalMs);
-
-            double ms = self.humanize ? (baseMs * rnd(0.75, 1.25)) : baseMs;
-            uint64_t interval = MAX([self ns2mach:(uint64_t)(ms * 1e6)], 1);
-
+            double ms = MAX(30.0, self.intervalMs);
+            if (self.humanize) ms *= rnd(0.8, 1.25);
             if (_points.count > 0) {
-                if (self.simultaneousMode) {
-                    for (ACPoint *p in _points) if (p.enabled) [self performOneClick:p.position];
-                } else {
-                    NSUInteger c = _points.count;
-                    for (NSUInteger i = 0; i < c; i++) {
-                        NSUInteger idx = (_idx + i) % c;
-                        ACPoint *p = _points[idx];
-                        if (p.enabled) {
-                            [self performOneClick:p.position];
-                            _idx = (idx + 1) % c;
-                            break;
-                        }
-                    }
-                }
+                NSUInteger idx = _idx % _points.count;
+                [self clickOnce:_points[idx].position];
+                _idx = (idx + 1) % _points.count;
             }
-
-            if (self.humanize && _sinceBreak >= 25) {
-                double chance = rnd(0.0, 1.0);
-                if (chance < 0.08) {
-                    double pause = rnd(1.0, 2.5);
-                    mach_wait_until(mach_absolute_time() + [self ns2mach:(uint64_t)(pause * 1e9)]);
-                    _sinceBreak = 0;
-                }
+            if (self.humanize && _sinceBreak >= 25 && rnd(0,1) < 0.07) {
+                usleep((useconds_t)(rnd(1.0, 2.5) * 1e6));
+                _sinceBreak = 0;
             }
-
-            nextFire += interval;
-            mach_wait_until(nextFire);
-            if (mach_absolute_time() > nextFire + interval * 4) nextFire = mach_absolute_time();
+            usleep((useconds_t)(ms * 1000.0));
         }
     }
 }
-
 - (void)start {
     if (_running) return;
     _running = YES;
-    _workerThread = [[NSThread alloc] initWithTarget:self selector:@selector(worker) object:nil];
-    _workerThread.qualityOfService = NSQualityOfServiceUserInteractive;
-    [_workerThread start];
+    _thread = [[NSThread alloc] initWithTarget:self selector:@selector(worker) object:nil];
+    _thread.qualityOfService = NSQualityOfServiceUserInteractive;
+    [_thread start];
 }
-- (void)stop { _running = NO; _workerThread = nil; }
+- (void)stop { _running = NO; _thread = nil; }
 - (BOOL)isRunning { return _running; }
 @end
 
-// ===================== AUTO BATTLE (OCR - ĐÚNG CƠ CHẾ GAME) =====================
-typedef NS_ENUM(NSInteger, ACBattlePhase) {
-    ACBattlePhaseIdle = 0,       // chờ
-    ACBattlePhaseSmashing,       // đang đập làng đối thủ (Attack)
-    ACBattlePhaseDigging,        // đang đào điểm X (Raid)
-};
-
-@interface ACAutoRaid : NSObject
-@property (nonatomic, assign) BOOL enabled;
-@property (nonatomic, strong) NSTimer *timer;
-@property (nonatomic, assign) BOOL busy;
-@property (nonatomic, assign) ACBattlePhase phase;
-@property (nonatomic, assign) NSTimeInterval battleStart;
-@property (nonatomic, assign) NSTimeInterval lastOKTime;
-@property (nonatomic, assign) NSInteger attacksDone;
-@property (nonatomic, assign) NSInteger raidsDone;
-@property (nonatomic, assign) NSInteger oksDone;
-@property (nonatomic, assign) NSInteger smashClicks;
-@property (nonatomic, copy) NSString *lastDetected;
-+ (instancetype)shared;
-- (void)startMonitoring;
-- (void)stopMonitoring;
-@end
-
-@implementation ACAutoRaid
-
-+ (instancetype)shared {
-    static ACAutoRaid *i; static dispatch_once_t o;
-    dispatch_once(&o, ^{ i = [ACAutoRaid new]; });
-    return i;
+// ===================== CROSSHAIR DETECTOR =====================
+static UIImage *snapshot(UIWindow *win) {
+    UIGraphicsImageRenderer *ren = [[UIGraphicsImageRenderer alloc] initWithSize:win.bounds.size];
+    return [ren imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        [win drawViewHierarchyInRect:win.bounds afterScreenUpdates:NO];
+    }];
 }
 
-- (void)startMonitoring {
-    if (self.timer) return;
-    self.enabled = YES;
-    self.busy = NO;
-    self.phase = ACBattlePhaseIdle;
-    self.lastOKTime = 0;
-    self.timer = [NSTimer scheduledTimerWithTimeInterval:1.0 target:self selector:@selector(tick) userInfo:nil repeats:YES];
-}
+// Quét pixel đỏ + trắng → tìm vòng ngắm (crosshair)
+static NSArray<NSValue *> *detectCrosshairs(UIImage *img, CGSize screenSize) {
+    NSMutableArray<NSValue *> *out = [NSMutableArray array];
+    if (!img.CGImage) return out;
 
-- (void)stopMonitoring {
-    self.enabled = NO;
-    [self.timer invalidate]; self.timer = nil;
-    self.busy = NO;
-    self.phase = ACBattlePhaseIdle;
-}
+    const size_t SW = 180;
+    size_t SH = (size_t)round((double)SW * img.size.height / MAX(1.0, img.size.width));
+    if (SH > 420) SH = 420;
+    uint8_t *buf = calloc(SW * SH * 4, 1);
+    if (!buf) return out;
 
-// ============ OCR TICK ============
-- (void)tick {
-    if (!self.enabled || self.busy) return;
-    self.busy = YES;
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(buf, SW, SH, 8, SW*4, cs, kCGImageAlphaPremultipliedLast);
+    CGContextTranslateCTM(ctx, 0, SH);
+    CGContextScaleCTM(ctx, 1, -1);
+    CGContextDrawImage(ctx, CGRectMake(0, 0, SW, SH), img.CGImage);
+    CGContextRelease(ctx);
+    CGColorSpaceRelease(cs);
 
-    // Timeout bảo vệ: nếu battle > 20s → force idle
-    if (self.phase != ACBattlePhaseIdle) {
-        if (CACurrentMediaTime() - self.battleStart > 20.0) {
-            self.phase = ACBattlePhaseIdle;
-            self.lastDetected = @"timeout";
+    const int CELL = 8;
+    int cols = (int)(SW / CELL), rows = (int)(SH / CELL);
+    if (cols < 1 || rows < 1) { free(buf); return out; }
+
+    int *redCnt   = calloc(cols * rows, sizeof(int));
+    int *whiteCnt = calloc(cols * rows, sizeof(int));
+    unsigned char *cand = calloc(cols * rows, 1);
+
+    for (int cy = 0; cy < rows; cy++) {
+        for (int cx = 0; cx < cols; cx++) {
+            int rc = 0, wc = 0;
+            for (int y = cy*CELL; y < cy*CELL+CELL && y < (int)SH; y++) {
+                for (int x = cx*CELL; x < cx*CELL+CELL && x < (int)SW; x++) {
+                    uint8_t *p = buf + (y*SW + x)*4;
+                    int r = p[0], g = p[1], b = p[2];
+                    if (r > 160 && g < 105 && b < 105) rc++;
+                    else if (r > 200 && g > 200 && b > 200) wc++;
+                }
+            }
+            redCnt[cy*cols+cx] = rc;
+            whiteCnt[cy*cols+cx] = wc;
+            if (rc >= 6 && wc >= 3 && wc >= rc * 0.18) cand[cy*cols+cx] = 1;
         }
     }
 
-    UIWindow *win = nil;
-    for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
-        if (![s isKindOfClass:[UIWindowScene class]]) continue;
-        UIWindowScene *ws = (UIWindowScene *)s;
-        for (UIWindow *w in ws.windows) if (w.isKeyWindow && w.windowLevel == UIWindowLevelNormal) { win = w; break; }
-        if (win) break;
+    // BFS gom cụm
+    unsigned char *vis = calloc(cols*rows, 1);
+    int dx[8] = {-1,0,1,-1,1,-1,0,1};
+    int dy[8] = {-1,-1,-1,0,0,1,1,1};
+    for (int i = 0; i < cols*rows; i++) {
+        if (!cand[i] || vis[i]) continue;
+        int stack[512]; int sp = 0; stack[sp++] = i; vis[i] = 1;
+        int totalR = 0, totalW = 0, area = 0;
+        double sx = 0, sy = 0;
+        while (sp > 0) {
+            int cur = stack[--sp];
+            int cx = cur % cols, cy = cur / cols;
+            totalR += redCnt[cur]; totalW += whiteCnt[cur];
+            area++;
+            double wx = redCnt[cur];
+            sx += (cx*CELL + CELL/2.0) * wx;
+            sy += (cy*CELL + CELL/2.0) * wx;
+            for (int k = 0; k < 8; k++) {
+                int nx = cx + dx[k], ny = cy + dy[k];
+                if (nx < 0 || ny < 0 || nx >= cols || ny >= rows) continue;
+                int ni = ny*cols + nx;
+                if (cand[ni] && !vis[ni]) { vis[ni] = 1; if (sp < 512) stack[sp++] = ni; }
+            }
+        }
+        if (area >= 2 && area <= 25 && totalR >= 15 && totalW >= 6 && totalR > 0) {
+            double px = sx / totalR;
+            double py = sy / totalR;
+            double xPt = px / SW * screenSize.width;
+            double yPt = py / SH * screenSize.height;
+            [out addObject:[NSValue valueWithCGPoint:CGPointMake(xPt, yPt)]];
+        }
     }
-    if (!win) { self.busy = NO; return; }
+    free(vis); free(redCnt); free(whiteCnt); free(cand); free(buf);
 
-    UIGraphicsImageRenderer *ren = [[UIGraphicsImageRenderer alloc] initWithSize:win.bounds.size];
-    UIImage *img = [ren imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
-        [win drawViewHierarchyInRect:win.bounds afterScreenUpdates:NO];
+    [out sortUsingComparator:^NSComparisonResult(NSValue *a, NSValue *b) {
+        CGPoint p1 = [a CGPointValue], p2 = [b CGPointValue];
+        if (p1.y < p2.y) return NSOrderedAscending;
+        if (p1.y > p2.y) return NSOrderedDescending;
+        return p1.x < p2.x ? NSOrderedAscending : NSOrderedDescending;
     }];
-
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        [self processImage:img];
-        self.busy = NO;
-    });
+    return out;
 }
 
-- (void)processImage:(UIImage *)img {
-    if (!img) return;
+// OCR tìm nút OK / COLLECT / CLAIM / CONTINUE / DONE
+static CGPoint detectOKButton(UIImage *img, CGSize screenSize, BOOL *found) {
+    *found = NO;
+    if (!img) return CGPointZero;
     VNImageRequestHandler *h = [[VNImageRequestHandler alloc] initWithCGImage:img.CGImage options:@{}];
-
-    __block CGPoint okPt = CGPointZero;
-    __block BOOL foundOK = NO;
-    __block BOOL foundSmash = NO;   // chữ "SMASH"/"ATTACK"/"HIT" trong trận attack
-    __block BOOL foundRaid = NO;    // chữ "RAID"/"STEAL" trong trận raid
-    __block BOOL foundSpin = NO;    // chữ "SPIN" trên nút chính
-
-    CGSize scr = UIScreen.mainScreen.bounds.size;
-
-    // === Keywords tiếng Anh (game Coin Master EN) ===
-    NSArray<NSString *> *okWords = @[
-        @"ok", @"okay", @"collect", @"claim", @"continue",
-        @"done", @"close", @"receive", @"take"
-    ];
-    NSArray<NSString *> *smashWords = @[
-        @"smash", @"attack", @"hit", @"destroy", @"break"
-    ];
-    NSArray<NSString *> *raidWords = @[
-        @"raid", @"steal", @"dig", @"loot"
-    ];
-
+    __block CGPoint result = CGPointZero;
+    __block BOOL hit = NO;
+    NSArray<NSString *> *words = @[@"ok", @"okay", @"collect", @"claim", @"continue", @"done", @"close"];
     VNRecognizeTextRequest *req = [[VNRecognizeTextRequest alloc] initWithCompletionHandler:^(VNRequest *r, NSError *e) {
         for (VNRecognizedTextObservation *obs in r.results) {
             VNRecognizedText *top = [[obs topCandidates:1] firstObject];
             if (!top) continue;
             NSString *txt = top.string.lowercaseString;
-            CGRect bb = obs.boundingBox;
-            CGPoint c = CGPointMake((bb.origin.x + bb.size.width/2.0) * scr.width,
-                                    (1.0 - bb.origin.y - bb.size.height/2.0) * scr.height);
-
-            for (NSString *w in okWords) {
-                if ([txt isEqualToString:w] || [txt containsString:w]) { foundOK = YES; okPt = c; }
+            for (NSString *w in words) {
+                if ([txt isEqualToString:w] || [txt containsString:w]) {
+                    CGRect bb = obs.boundingBox;
+                    result = CGPointMake((bb.origin.x + bb.size.width/2.0) * screenSize.width,
+                                         (1.0 - bb.origin.y - bb.size.height/2.0) * screenSize.height);
+                    hit = YES;
+                }
             }
-            for (NSString *w in smashWords) {
-                if ([txt containsString:w]) foundSmash = YES;
-            }
-            for (NSString *w in raidWords) {
-                if ([txt containsString:w]) foundRaid = YES;
-            }
-            if ([txt containsString:@"spin"]) foundSpin = YES;
         }
     }];
     req.recognitionLevel = VNRequestTextRecognitionLevelFast;
     req.recognitionLanguages = @[@"en-US"];
     req.usesLanguageCorrection = NO;
     [h performRequests:@[req] error:nil];
+    *found = hit;
+    return result;
+}
 
-    self.lastDetected = [NSString stringWithFormat:@"S:%d R:%d OK:%d Spin:%d",
-        foundSmash, foundRaid, foundOK, foundSpin];
+// ===================== AUTO BATTLE =====================
+@interface ACAutoBattle : NSObject
+@property (nonatomic, assign) BOOL enabled;
+@property (nonatomic, assign) NSInteger targetsSeen;
+@property (nonatomic, assign) NSInteger clickedCount;
+@property (nonatomic, assign) NSInteger okClicks;
+@property (nonatomic, strong) NSString *lastStatus;
+@property (nonatomic, strong) NSMutableArray<NSValue *> *recentClicks;
++ (instancetype)shared;
+- (void)start;
+- (void)stop;
+@end
 
+@implementation ACAutoBattle {
+    NSTimer *_timer;
+    BOOL _busy;
+    BOOL _wasInBattle;
+    NSTimeInterval _lastTargetSeen;
+    NSTimeInterval _lastOK;
+}
++ (instancetype)shared {
+    static ACAutoBattle *i; static dispatch_once_t o;
+    dispatch_once(&o, ^{
+        i = [ACAutoBattle new];
+        i.recentClicks = [NSMutableArray array];
+        i.lastStatus = @"idle";
+    });
+    return i;
+}
+- (void)start {
+    if (_timer) return;
+    self.enabled = YES;
+    _lastTargetSeen = 0; _lastOK = 0; _wasInBattle = NO;
+    _timer = [NSTimer scheduledTimerWithTimeInterval:0.75 target:self selector:@selector(tick) userInfo:nil repeats:YES];
+}
+- (void)stop {
+    self.enabled = NO;
+    [_timer invalidate]; _timer = nil;
+    _busy = NO;
+}
+- (void)tick {
+    if (!self.enabled || _busy) return;
+    _busy = YES;
+    onMain(^{
+        UIWindow *win = keyWin();
+        if (!win) { _busy = NO; return; }
+        UIImage *img = snapshot(win);
+        CGSize sz = win.bounds.size;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            [self process:img size:sz];
+            _busy = NO;
+        });
+    });
+}
+- (void)process:(UIImage *)img size:(CGSize)sz {
     NSTimeInterval now = CACurrentMediaTime();
+    NSArray<NSValue *> *targets = detectCrosshairs(img, sz);
+    self.targetsSeen = targets.count;
 
-    // === Ưu tiên 1: Nút OK/Collect xuất hiện → kết thúc trận ===
-    if (foundOK) {
-        if (now - self.lastOKTime > 2.5) {
-            self.lastOKTime = now;
-            self.phase = ACBattlePhaseIdle;
-            self.oksDone++;
-            dispatch_async(dispatch_get_global_queue(0, 0), ^{
-                [[ACEngine shared] performOneClick:okPt];
-            });
-        }
-        return;
+    // Dọn recent clicks > 3s
+    NSMutableArray *keep = [NSMutableArray array];
+    for (NSValue *v in self.recentClicks) {
+        // Lưu thời gian kèm trong 1 mảng song song? Đơn giản: dùng count giới hạn
+        [keep addObject:v];
+        if (keep.count > 20) break;
     }
+    self.recentClicks = keep;
 
-    // === Ưu tiên 2: Chữ RAID/STEAL → vào phase đào điểm X ===
-    if (foundRaid && self.phase == ACBattlePhaseIdle) {
-        self.phase = ACBattlePhaseDigging;
-        self.battleStart = now;
-        self.raidsDone++;
-        // Đợi 2s cho cảnh chuyển vào làng
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_global_queue(0, 0), ^{
-            [self startGridDig];
-        });
-        return;
-    }
-
-    // === Ưu tiên 3: Chữ SMASH/ATTACK → vào phase đập làng ===
-    if (foundSmash && self.phase == ACBattlePhaseIdle) {
-        self.phase = ACBattlePhaseSmashing;
-        self.battleStart = now;
-        self.attacksDone++;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_global_queue(0, 0), ^{
-            [self startGridSmash];
-        });
-        return;
-    }
-}
-
-// ============ SMASH GRID (Attack - đập làng) ============
-- (void)startGridSmash {
-    if (!self.enabled || self.phase != ACBattlePhaseSmashing) return;
-
-    CGSize scr = UIScreen.mainScreen.bounds.size;
-    // Làng đối thủ: nửa trên màn hình, từ 25% đến 68% chiều cao
-    CGFloat xMin = scr.width * 0.08;
-    CGFloat xMax = scr.width * 0.92;
-    CGFloat yMin = scr.height * 0.28;
-    CGFloat yMax = scr.height * 0.68;
-
-    // Lưới 4x3 = 12 ô, shuffle
-    int cols = 4, rows = 3;
-    CGFloat cw = (xMax - xMin) / cols;
-    CGFloat ch = (yMax - yMin) / rows;
-    NSMutableArray<NSValue *> *cells = [NSMutableArray array];
-    for (int r = 0; r < rows; r++) {
-        for (int c = 0; c < cols; c++) {
-            CGPoint p = CGPointMake(xMin + c*cw + cw/2.0, yMin + r*ch + ch/2.0);
-            [cells addObject:[NSValue valueWithCGPoint:p]];
-        }
-    }
-    for (NSUInteger i = cells.count; i > 1; i--) {
-        [cells exchangeObjectAtIndex:i-1 withObjectAtIndex:arc4random_uniform((uint32_t)i)];
-    }
-
-    __weak ACAutoRaid *ws = self;
-    dispatch_async(dispatch_get_global_queue(0, 0), ^{
-        for (int round = 0; round < 2; round++) {  // 2 vòng = 24 lần click
-            for (NSValue *v in cells) {
-                if (!ws.enabled) return;
-                if (ws.phase != ACBattlePhaseSmashing) return;
-                CGPoint pt = [v CGPointValue];
-                pt.x += rnd(-25, 25);
-                pt.y += rnd(-25, 25);
-                pt.x = MAX(15, MIN(scr.width - 15, pt.x));
-                pt.y = MAX(15, MIN(scr.height - 15, pt.y));
-                [[ACEngine shared] performOneClick:pt];
-                ws.smashClicks++;
-                // Delay random 400-800ms giữa các lần đập
-                usleep((useconds_t)(rnd(400000, 800000)));
+    if (targets.count > 0) {
+        _wasInBattle = YES;
+        _lastTargetSeen = now;
+        // Chọn target chưa click gần đây (cách > 40pt)
+        NSValue *chosen = nil;
+        for (NSValue *t in targets) {
+            CGPoint p = [t CGPointValue];
+            BOOL near = NO;
+            for (NSValue *c in self.recentClicks) {
+                CGPoint q = [c CGPointValue];
+                if (hypot(p.x-q.x, p.y-q.y) < 40) { near = YES; break; }
             }
+            if (!near) { chosen = t; break; }
         }
-    });
-}
-
-// ============ DIG GRID (Raid - đào 4 điểm X) ============
-- (void)startGridDig {
-    if (!self.enabled || self.phase != ACBattlePhaseDigging) return;
-
-    CGSize scr = UIScreen.mainScreen.bounds.size;
-    // 4 điểm X thường nằm giữa màn hình, xếp ngang hoặc 2x2
-    // Ước lượng: 40%-62% chiều cao, 15%-85% chiều rộng
-    CGFloat y1 = scr.height * 0.42;
-    CGFloat y2 = scr.height * 0.58;
-    CGFloat x1 = scr.width * 0.20;
-    CGFloat x2 = scr.width * 0.40;
-    CGFloat x3 = scr.width * 0.60;
-    CGFloat x4 = scr.width * 0.80;
-
-    NSArray<NSValue *> *digPoints = @[
-        [NSValue valueWithCGPoint:CGPointMake(x1, y1)],
-        [NSValue valueWithCGPoint:CGPointMake(x2, y1)],
-        [NSValue valueWithCGPoint:CGPointMake(x3, y1)],
-        [NSValue valueWithCGPoint:CGPointMake(x4, y1)],
-        // Nếu bố cục khác (2x2), vẫn phủ vùng rộng
-        [NSValue valueWithCGPoint:CGPointMake(x2, y2)],
-        [NSValue valueWithCGPoint:CGPointMake(x3, y2)],
-    ];
-
-    __weak ACAutoRaid *ws = self;
-    dispatch_async(dispatch_get_global_queue(0, 0), ^{
-        // Chỉ cần 3-4 lần click, không cần nhiều như smash
-        for (NSValue *v in digPoints) {
-            if (!ws.enabled) return;
-            if (ws.phase != ACBattlePhaseDigging) return;
-            CGPoint pt = [v CGPointValue];
-            pt.x += rnd(-20, 20);
-            pt.y += rnd(-20, 20);
-            pt.x = MAX(15, MIN(scr.width - 15, pt.x));
-            pt.y = MAX(15, MIN(scr.height - 15, pt.y));
-            [[ACEngine shared] performOneClick:pt];
-            ws.smashClicks++;
-            usleep((useconds_t)(rnd(600000, 900000)));  // 600-900ms
+        if (!chosen) {
+            // Tất cả đã click → coi như xong, đợi nhảy màn hình
+            self.lastStatus = [NSString stringWithFormat:@"targets=%ld (all clicked)", (long)targets.count];
+            return;
         }
-    });
-}
+        CGPoint p = [chosen CGPointValue];
+        p.x += rnd(-8, 8); p.y += rnd(-8, 8);
+        // giới hạn trong màn hình
+        p.x = MAX(20, MIN(sz.width-20, p.x));
+        p.y = MAX(20, MIN(sz.height-20, p.y));
+        [self.recentClicks addObject:[NSValue valueWithCGPoint:p]];
+        self.clickedCount++;
+        self.lastStatus = [NSString stringWithFormat:@"targets=%ld clicked=%ld", (long)targets.count, (long)self.clickedCount];
+        double hold = rnd(70, 140);
+        doClick(p, hold);
+        return;
+    }
 
+    // Không có target
+    if (_wasInBattle && (now - _lastTargetSeen > 1.0)) {
+        // Có thể vừa xong battle → tìm nút OK
+        BOOL found = NO;
+        CGPoint okPt = detectOKButton(img, sz, &found);
+        if (found && (now - _lastOK > 2.5)) {
+            _lastOK = now;
+            self.okClicks++;
+            self.lastStatus = [NSString stringWithFormat:@"OK clicked (#%ld)", (long)self.okClicks];
+            doClick(okPt, rnd(70, 140));
+            self.recentClicks = [NSMutableArray array];
+            _wasInBattle = NO;
+            return;
+        }
+        // Không thấy OK, vẫn để _wasInBattle=YES chờ thêm
+        self.lastStatus = [NSString stringWithFormat:@"waiting OK... (%ld)", (long)targets.count];
+    } else {
+        self.lastStatus = [NSString stringWithFormat:@"idle | targets=%ld", (long)targets.count];
+    }
+}
 @end
 
 // ===================== PASS-THROUGH WINDOW =====================
@@ -546,31 +470,27 @@ typedef NS_ENUM(NSInteger, ACBattlePhase) {
 @end
 
 // ===================== UI =====================
-#define C_PARCH  [UIColor colorWithRed:0.96 green:0.88 blue:0.76 alpha:1.0]
-#define C_WOOD   [UIColor colorWithRed:0.55 green:0.30 blue:0.14 alpha:1.0]
-#define C_CARD   [UIColor colorWithRed:1.00 green:0.97 blue:0.92 alpha:1.0]
-#define C_TEXT   [UIColor colorWithRed:0.48 green:0.24 blue:0.11 alpha:1.0]
-#define C_QUAY   [UIColor colorWithRed:0.88 green:0.29 blue:0.13 alpha:1.0]
-#define C_QDARK  [UIColor colorWithRed:0.68 green:0.19 blue:0.07 alpha:1.0]
-#define C_GOLD   [UIColor colorWithRed:0.98 green:0.78 blue:0.22 alpha:1.0]
-#define C_GREEN  [UIColor colorWithRed:0.25 green:0.68 blue:0.34 alpha:1.0]
+#define C_PARCH [UIColor colorWithRed:0.96 green:0.88 blue:0.76 alpha:1]
+#define C_WOOD  [UIColor colorWithRed:0.55 green:0.30 blue:0.14 alpha:1]
+#define C_CARD  [UIColor colorWithRed:1.00 green:0.97 blue:0.92 alpha:1]
+#define C_TEXT  [UIColor colorWithRed:0.48 green:0.24 blue:0.11 alpha:1]
+#define C_QUAY  [UIColor colorWithRed:0.88 green:0.29 blue:0.13 alpha:1]
+#define C_GOLD  [UIColor colorWithRed:0.98 green:0.78 blue:0.22 alpha:1]
+#define C_GREEN [UIColor colorWithRed:0.25 green:0.68 blue:0.34 alpha:1]
 
 @interface ACOverlay : NSObject
-@property (nonatomic, strong) ACPassWindow *window;
+@property (nonatomic, strong) ACPassWindow *win;
 @property (nonatomic, strong) UIButton *fab;
 @property (nonatomic, strong) UIView *panel;
-@property (nonatomic, strong) UILabel *statusLabel;
-@property (nonatomic, strong) UILabel *raidStatusLabel;
+@property (nonatomic, strong) UILabel *status;
+@property (nonatomic, strong) UILabel *battleStatus;
 @property (nonatomic, strong) UILabel *speedLabel;
-@property (nonatomic, strong) UISlider *speedSlider;
-@property (nonatomic, strong) UISegmentedControl *modeSeg;
-@property (nonatomic, strong) UISegmentedControl *methodSeg;
-@property (nonatomic, strong) UISwitch *humanSwitch;
-@property (nonatomic, strong) UISwitch *raidSwitch;
-@property (nonatomic, strong) UIScrollView *pointsScroll;
-@property (nonatomic, strong) UIButton *actionBtn;
-@property (nonatomic, strong) NSTimer *timer;
-@property (nonatomic, strong) UIView *captureView;
+@property (nonatomic, strong) UISlider *slider;
+@property (nonatomic, strong) UISwitch *spinSw;
+@property (nonatomic, strong) UISwitch *battleSw;
+@property (nonatomic, strong) UISwitch *humanSw;
+@property (nonatomic, strong) NSTimer *uiTimer;
+@property (nonatomic, strong) UIView *capture;
 + (instancetype)shared;
 - (void)show;
 @end
@@ -581,43 +501,37 @@ typedef NS_ENUM(NSInteger, ACBattlePhase) {
     dispatch_once(&o, ^{ i = [ACOverlay new]; });
     return i;
 }
-
 - (void)show {
-    if (self.window) { self.window.hidden = NO; return; }
-    UIWindowScene *scene = nil;
+    if (self.win) { self.win.hidden = NO; return; }
+    UIWindowScene *sc = nil;
     for (UIScene *s in UIApplication.sharedApplication.connectedScenes)
-        if ([s isKindOfClass:[UIWindowScene class]]) { scene = (UIWindowScene *)s; break; }
-    if (!scene) scene = UIApplication.sharedApplication.windows.firstObject.windowScene;
-    if (!scene) return;
-
-    self.window = [[ACPassWindow alloc] initWithWindowScene:scene];
-    self.window.frame = UIScreen.mainScreen.bounds;
-    self.window.windowLevel = UIWindowLevelAlert + 2000;
-    self.window.backgroundColor = UIColor.clearColor;
+        if ([s isKindOfClass:[UIWindowScene class]]) { sc = (UIWindowScene *)s; break; }
+    if (!sc) sc = UIApplication.sharedApplication.windows.firstObject.windowScene;
+    if (!sc) return;
+    self.win = [[ACPassWindow alloc] initWithWindowScene:sc];
+    self.win.frame = UIScreen.mainScreen.bounds;
+    self.win.windowLevel = UIWindowLevelAlert + 2000;
+    self.win.backgroundColor = UIColor.clearColor;
     UIViewController *vc = [UIViewController new];
     vc.view.backgroundColor = UIColor.clearColor;
-    self.window.rootViewController = vc;
-    self.window.hidden = NO;
+    self.win.rootViewController = vc;
+    self.win.hidden = NO;
 
     [self buildFab];
     [self buildPanel];
     self.panel.hidden = YES;
-    self.timer = [NSTimer scheduledTimerWithTimeInterval:0.25 target:self selector:@selector(refresh) userInfo:nil repeats:YES];
+    self.uiTimer = [NSTimer scheduledTimerWithTimeInterval:0.2 target:self selector:@selector(refresh) userInfo:nil repeats:YES];
 }
-
 - (UIButton *)tile:(NSString *)t f:(CGRect)f {
     UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
     b.frame = f; b.backgroundColor = C_CARD; b.layer.cornerRadius = 12;
     b.layer.borderWidth = 2.5;
     b.layer.borderColor = [UIColor colorWithRed:0.76 green:0.58 blue:0.38 alpha:1].CGColor;
-    b.layer.shadowColor = UIColor.blackColor.CGColor;
-    b.layer.shadowOpacity = 0.18; b.layer.shadowOffset = CGSizeMake(0, 3); b.layer.shadowRadius = 2;
     [b setTitle:t forState:UIControlStateNormal];
     [b setTitleColor:C_TEXT forState:UIControlStateNormal];
     b.titleLabel.font = [UIFont boldSystemFontOfSize:13];
     return b;
 }
-
 - (void)buildFab {
     CGFloat sz = 62;
     self.fab = [UIButton buttonWithType:UIButtonTypeCustom];
@@ -625,315 +539,205 @@ typedef NS_ENUM(NSInteger, ACBattlePhase) {
                                 UIScreen.mainScreen.bounds.size.height * 0.55, sz, sz);
     self.fab.backgroundColor = C_WOOD; self.fab.layer.cornerRadius = sz/2;
     self.fab.layer.borderWidth = 4; self.fab.layer.borderColor = C_GOLD.CGColor;
-    self.fab.layer.shadowColor = UIColor.blackColor.CGColor;
-    self.fab.layer.shadowOpacity = 0.4; self.fab.layer.shadowOffset = CGSizeMake(0, 3);
     [self.fab setTitle:@"⚡" forState:UIControlStateNormal];
     self.fab.titleLabel.font = [UIFont systemFontOfSize:28];
     [self.fab addTarget:self action:@selector(togglePanel) forControlEvents:UIControlEventTouchUpInside];
-    [self.window.rootViewController.view addSubview:self.fab];
-    [self.fab addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragFab:)]];
+    [self.win.rootViewController.view addSubview:self.fab];
+    [self.fab addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(drag:)]];
 }
-- (void)dragFab:(UIPanGestureRecognizer *)pan {
-    CGPoint t = [pan translationInView:self.window];
+- (void)drag:(UIPanGestureRecognizer *)g {
+    CGPoint t = [g translationInView:self.win];
     CGPoint c = self.fab.center; c.x += t.x; c.y += t.y;
     CGSize b = UIScreen.mainScreen.bounds.size;
     c.x = MAX(34, MIN(b.width-34, c.x)); c.y = MAX(34, MIN(b.height-34, c.y));
-    self.fab.center = c; [pan setTranslation:CGPointZero inView:self.window];
+    self.fab.center = c; [g setTranslation:CGPointZero inView:self.win];
 }
-- (void)togglePanel {
-    self.panel.hidden = !self.panel.hidden;
-    if (!self.panel.hidden) [self reloadPoints];
-}
+- (void)togglePanel { self.panel.hidden = !self.panel.hidden; }
 
 - (void)buildPanel {
     CGFloat w = MIN(UIScreen.mainScreen.bounds.size.width - 24, 370);
-    CGFloat h = 700;
+    CGFloat h = 560;
     CGRect sc = UIScreen.mainScreen.bounds;
     self.panel = [[UIView alloc] initWithFrame:CGRectMake((sc.size.width-w)/2, (sc.size.height-h)/2, w, h)];
-    self.panel.backgroundColor = C_PARCH; self.panel.layer.cornerRadius = 20;
-    self.panel.layer.borderWidth = 5; self.panel.layer.borderColor = C_WOOD.CGColor;
-    self.panel.layer.shadowColor = UIColor.blackColor.CGColor;
-    self.panel.layer.shadowOpacity = 0.55; self.panel.layer.shadowOffset = CGSizeMake(0, 6); self.panel.layer.shadowRadius = 10;
-    [self.window.rootViewController.view addSubview:self.panel];
+    self.panel.backgroundColor = C_PARCH;
+    self.panel.layer.cornerRadius = 20;
+    self.panel.layer.borderWidth = 5;
+    self.panel.layer.borderColor = C_WOOD.CGColor;
+    [self.win.rootViewController.view addSubview:self.panel];
 
     UIView *hd = [[UIView alloc] initWithFrame:CGRectMake(0,0,w,52)];
-    hd.backgroundColor = C_WOOD; hd.layer.cornerRadius = 14;
+    hd.backgroundColor = C_WOOD;
+    hd.layer.cornerRadius = 14;
     hd.layer.maskedCorners = kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner;
     [self.panel addSubview:hd];
     UILabel *tt = [[UILabel alloc] initWithFrame:CGRectMake(16,8,w-80,36)];
     tt.text = @"ClkZypain"; tt.textColor = C_GOLD;
     tt.font = [UIFont boldSystemFontOfSize:24];
-    tt.shadowColor = UIColor.blackColor; tt.shadowOffset = CGSizeMake(0,2);
     [hd addSubview:tt];
     UIButton *cb = [UIButton buttonWithType:UIButtonTypeCustom];
-    cb.frame = CGRectMake(w-52,10,36,32); cb.backgroundColor = C_QUAY; cb.layer.cornerRadius = 10;
+    cb.frame = CGRectMake(w-52,10,36,32);
+    cb.backgroundColor = C_QUAY; cb.layer.cornerRadius = 10;
     [cb setTitle:@"—" forState:UIControlStateNormal];
     cb.titleLabel.font = [UIFont boldSystemFontOfSize:20];
     [cb addTarget:self action:@selector(togglePanel) forControlEvents:UIControlEventTouchUpInside];
     [hd addSubview:cb];
 
-    // Status
-    self.statusLabel = [[UILabel alloc] initWithFrame:CGRectMake(16,58,w-32,22)];
-    self.statusLabel.textAlignment = NSTextAlignmentCenter;
-    self.statusLabel.textColor = C_TEXT; self.statusLabel.font = [UIFont boldSystemFontOfSize:12];
-    [self.panel addSubview:self.statusLabel];
+    self.status = [[UILabel alloc] initWithFrame:CGRectMake(16,58,w-32,22)];
+    self.status.textAlignment = NSTextAlignmentCenter;
+    self.status.textColor = C_TEXT; self.status.font = [UIFont boldSystemFontOfSize:12];
+    [self.panel addSubview:self.status];
 
-    self.raidStatusLabel = [[UILabel alloc] initWithFrame:CGRectMake(16,82,w-32,20)];
-    self.raidStatusLabel.textAlignment = NSTextAlignmentCenter;
-    self.raidStatusLabel.textColor = C_TEXT; self.raidStatusLabel.font = [UIFont boldSystemFontOfSize:11];
-    [self.panel addSubview:self.raidStatusLabel];
+    self.battleStatus = [[UILabel alloc] initWithFrame:CGRectMake(16,82,w-32,20)];
+    self.battleStatus.textAlignment = NSTextAlignmentCenter;
+    self.battleStatus.textColor = C_TEXT; self.battleStatus.font = [UIFont boldSystemFontOfSize:11];
+    [self.panel addSubview:self.battleStatus];
 
-    // Speed
     self.speedLabel = [[UILabel alloc] initWithFrame:CGRectMake(16,106,w-32,20)];
     self.speedLabel.textAlignment = NSTextAlignmentCenter;
     self.speedLabel.textColor = C_TEXT; self.speedLabel.font = [UIFont boldSystemFontOfSize:13];
     [self.panel addSubview:self.speedLabel];
 
-    self.speedSlider = [[UISlider alloc] initWithFrame:CGRectMake(16,130,w-32,26)];
-    self.speedSlider.minimumValue = 0.0; self.speedSlider.maximumValue = 1.0;
-    self.speedSlider.value = 0.5;
-    self.speedSlider.minimumTrackTintColor = C_QUAY;
-    self.speedSlider.maximumTrackTintColor = [UIColor colorWithWhite:0.75 alpha:1];
-    [self.speedSlider addTarget:self action:@selector(speedChanged) forControlEvents:UIControlEventValueChanged];
-    [self.panel addSubview:self.speedSlider];
+    self.slider = [[UISlider alloc] initWithFrame:CGRectMake(16,130,w-32,26)];
+    self.slider.minimumValue = 0; self.slider.maximumValue = 1; self.slider.value = 0.5;
+    self.slider.minimumTrackTintColor = C_QUAY;
+    [self.slider addTarget:self action:@selector(speedChanged) forControlEvents:UIControlEventValueChanged];
+    [self.panel addSubview:self.slider];
 
-    NSArray *presets = @[@"30", @"60", @"120", @"250", @"500", @"1000"];
+    // Presets
+    NSArray *presets = @[@"50", @"100", @"150", @"300", @"500", @"1000"];
     CGFloat bw = (w-32-25)/6.0;
     for (int i = 0; i < 6; i++) {
         UIButton *b = [self tile:presets[i] f:CGRectMake(16+i*(bw+5),160,bw,30)];
         b.titleLabel.font = [UIFont boldSystemFontOfSize:11];
         b.tag = 200+i;
-        [b addTarget:self action:@selector(presetTapped:) forControlEvents:UIControlEventTouchUpInside];
+        [b addTarget:self action:@selector(preset:) forControlEvents:UIControlEventTouchUpInside];
         [self.panel addSubview:b];
     }
 
-    self.modeSeg = [[UISegmentedControl alloc] initWithItems:@[@"Luân phiên", @"Cùng lúc"]];
-    self.modeSeg.frame = CGRectMake(16,196,w-32,30);
-    self.modeSeg.selectedSegmentIndex = 0;
-    self.modeSeg.selectedSegmentTintColor = C_QUAY;
-    [self.modeSeg setTitleTextAttributes:@{NSForegroundColorAttributeName:C_TEXT, NSFontAttributeName:[UIFont boldSystemFontOfSize:12]} forState:UIControlStateNormal];
-    [self.modeSeg setTitleTextAttributes:@{NSForegroundColorAttributeName:UIColor.whiteColor, NSFontAttributeName:[UIFont boldSystemFontOfSize:12]} forState:UIControlStateSelected];
-    [self.modeSeg addTarget:self action:@selector(modeChanged) forControlEvents:UIControlEventValueChanged];
-    [self.panel addSubview:self.modeSeg];
-
-    self.methodSeg = [[UISegmentedControl alloc] initWithItems:@[@"UIKit (ổn định)", @"IOHID (TrollStore)"]];
-    self.methodSeg.frame = CGRectMake(16,232,w-32,30);
-    self.methodSeg.selectedSegmentIndex = 0;
-    self.methodSeg.selectedSegmentTintColor = C_QUAY;
-    [self.methodSeg setTitleTextAttributes:@{NSForegroundColorAttributeName:C_TEXT, NSFontAttributeName:[UIFont boldSystemFontOfSize:11]} forState:UIControlStateNormal];
-    [self.methodSeg setTitleTextAttributes:@{NSForegroundColorAttributeName:UIColor.whiteColor, NSFontAttributeName:[UIFont boldSystemFontOfSize:11]} forState:UIControlStateSelected];
-    [self.methodSeg addTarget:self action:@selector(methodChanged) forControlEvents:UIControlEventValueChanged];
-    [self.panel addSubview:self.methodSeg];
-
-    UILabel *hl = [[UILabel alloc] initWithFrame:CGRectMake(16,268,220,26)];
-    hl.text = @"Giống người thật (Random)"; hl.textColor = C_TEXT; hl.font = [UIFont boldSystemFontOfSize:12];
+    // Human switch
+    UILabel *hl = [[UILabel alloc] initWithFrame:CGRectMake(16,200,220,26)];
+    hl.text = @"Giống người (Random)"; hl.textColor = C_TEXT; hl.font = [UIFont boldSystemFontOfSize:13];
     [self.panel addSubview:hl];
-    self.humanSwitch = [[UISwitch alloc] initWithFrame:CGRectMake(w-64,266,50,28)];
-    self.humanSwitch.on = YES; self.humanSwitch.onTintColor = C_GREEN;
-    self.humanSwitch.transform = CGAffineTransformMakeScale(0.85, 0.85);
-    [self.humanSwitch addTarget:self action:@selector(humanChanged) forControlEvents:UIControlEventValueChanged];
-    [self.panel addSubview:self.humanSwitch];
+    self.humanSw = [[UISwitch alloc] initWithFrame:CGRectMake(w-64,198,50,28)];
+    self.humanSw.on = YES; self.humanSw.onTintColor = C_GREEN;
+    [self.humanSw addTarget:self action:@selector(humanChanged) forControlEvents:UIControlEventValueChanged];
+    [self.panel addSubview:self.humanSw];
 
-    UILabel *rl = [[UILabel alloc] initWithFrame:CGRectMake(16,300,220,26)];
-    rl.text = @"Auto Attack/Raid (OCR)"; rl.textColor = C_TEXT; rl.font = [UIFont boldSystemFontOfSize:12];
-    [self.panel addSubview:rl];
-    self.raidSwitch = [[UISwitch alloc] initWithFrame:CGRectMake(w-64,298,50,28)];
-    self.raidSwitch.onTintColor = C_QUAY;
-    self.raidSwitch.transform = CGAffineTransformMakeScale(0.85, 0.85);
-    [self.raidSwitch addTarget:self action:@selector(raidChanged) forControlEvents:UIControlEventValueChanged];
-    [self.panel addSubview:self.raidSwitch];
+    // Auto Spin
+    UILabel *sl = [[UILabel alloc] initWithFrame:CGRectMake(16,236,220,26)];
+    sl.text = @"Auto Spin (điểm đã chọn)"; sl.textColor = C_TEXT; sl.font = [UIFont boldSystemFontOfSize:13];
+    [self.panel addSubview:sl];
+    self.spinSw = [[UISwitch alloc] initWithFrame:CGRectMake(w-64,234,50,28)];
+    self.spinSw.onTintColor = C_GREEN;
+    [self.spinSw addTarget:self action:@selector(spinChanged) forControlEvents:UIControlEventValueChanged];
+    [self.panel addSubview:self.spinSw];
 
-    UIButton *addBtn = [self tile:@"+ Điểm" f:CGRectMake(16,332,80,32)];
+    // Auto Battle
+    UILabel *bl = [[UILabel alloc] initWithFrame:CGRectMake(16,272,220,26)];
+    bl.text = @"Auto Attack/Raid (Crosshair)"; bl.textColor = C_TEXT; bl.font = [UIFont boldSystemFontOfSize:13];
+    [self.panel addSubview:bl];
+    self.battleSw = [[UISwitch alloc] initWithFrame:CGRectMake(w-64,270,50,28)];
+    self.battleSw.onTintColor = C_QUAY;
+    [self.battleSw addTarget:self action:@selector(battleChanged) forControlEvents:UIControlEventValueChanged];
+    [self.panel addSubview:self.battleSw];
+
+    // Buttons
+    UIButton *addBtn = [self tile:@"+ Điểm Spin" f:CGRectMake(16,310,110,36)];
     addBtn.backgroundColor = C_GOLD;
     [addBtn addTarget:self action:@selector(startCapture) forControlEvents:UIControlEventTouchUpInside];
     [self.panel addSubview:addBtn];
-    UIButton *clrBtn = [self tile:@"Xóa" f:CGRectMake(w-72,332,60,32)];
+    UIButton *clrBtn = [self tile:@"Xóa điểm" f:CGRectMake(w-116,310,100,36)];
     clrBtn.backgroundColor = C_QUAY; [clrBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-    [clrBtn addTarget:self action:@selector(clearAll) forControlEvents:UIControlEventTouchUpInside];
+    [clrBtn addTarget:self action:@selector(clearPts) forControlEvents:UIControlEventTouchUpInside];
     [self.panel addSubview:clrBtn];
 
-    self.pointsScroll = [[UIScrollView alloc] initWithFrame:CGRectMake(16,370,w-32,90)];
-    self.pointsScroll.backgroundColor = [UIColor colorWithWhite:1 alpha:0.45];
-    self.pointsScroll.layer.cornerRadius = 12;
-    self.pointsScroll.layer.borderWidth = 1.5;
-    self.pointsScroll.layer.borderColor = [UIColor colorWithRed:0.72 green:0.55 blue:0.36 alpha:1].CGColor;
-    [self.panel addSubview:self.pointsScroll];
-
     UIButton *testBtn = [UIButton buttonWithType:UIButtonTypeCustom];
-    testBtn.frame = CGRectMake(16,468,w-32,34);
+    testBtn.frame = CGRectMake(16,358,w-32,44);
     testBtn.backgroundColor = C_GREEN; testBtn.layer.cornerRadius = 12;
-    [testBtn setTitle:@"▶ TEST 1 CLICK" forState:UIControlStateNormal];
+    [testBtn setTitle:@"▶ TEST CLICK (1 lần)" forState:UIControlStateNormal];
     [testBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-    testBtn.titleLabel.font = [UIFont boldSystemFontOfSize:14];
+    testBtn.titleLabel.font = [UIFont boldSystemFontOfSize:16];
     [testBtn addTarget:self action:@selector(testClick) forControlEvents:UIControlEventTouchUpInside];
     [self.panel addSubview:testBtn];
 
-    self.actionBtn = [UIButton buttonWithType:UIButtonTypeCustom];
-    self.actionBtn.frame = CGRectMake(28,516,w-56,72);
-    self.actionBtn.backgroundColor = C_QUAY;
-    self.actionBtn.layer.cornerRadius = 22; self.actionBtn.layer.borderWidth = 4;
-    self.actionBtn.layer.borderColor = C_QDARK.CGColor;
-    self.actionBtn.layer.shadowColor = UIColor.blackColor.CGColor;
-    self.actionBtn.layer.shadowOpacity = 0.4; self.actionBtn.layer.shadowOffset = CGSizeMake(0,5);
-    [self.actionBtn setTitle:@"QUAY (BẬT AUTO)" forState:UIControlStateNormal];
-    [self.actionBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-    self.actionBtn.titleLabel.font = [UIFont boldSystemFontOfSize:20];
-    [self.actionBtn addTarget:self action:@selector(toggleAuto) forControlEvents:UIControlEventTouchUpInside];
-    [self.panel addSubview:self.actionBtn];
-
-    UILabel *info = [[UILabel alloc] initWithFrame:CGRectMake(16,600,w-32,80)];
-    info.numberOfLines = 0; info.font = [UIFont systemFontOfSize:10]; info.textColor = C_TEXT;
+    UILabel *info = [[UILabel alloc] initWithFrame:CGRectMake(16,414,w-32,130)];
+    info.numberOfLines = 0; info.font = [UIFont systemFontOfSize:11]; info.textColor = C_TEXT;
     info.textAlignment = NSTextAlignmentCenter;
-    info.text = @"OCR đọc chữ trên nút game (EN):\n- SMASH/ATTACK → đập 12 ô lưới làng\n- RAID/STEAL → đào 4 điểm X\n- OK/COLLECT → đóng kết quả\nBật Auto Attack/Raid rồi quay bình thường.";
+    info.text = @"HƯỚNG DẪN:\n1. '+ Điểm Spin' → chạm nút SPIN (màn chính)\n2. Bật Auto Spin → tool tự quay\n3. Bật Auto Attack/Raid → tự đập khi\n   thấy vòng ngắm đỏ trong màn Attack\n   và tự bấm OK khi xong\n\nĐang phát hiện: 0 vòng ngắm";
     [self.panel addSubview:info];
+    info.tag = 999;
 
-    [self updateSpeedLabel];
-    [self reloadPoints];
+    [self updateSpeed];
     [self refresh];
 }
-
 - (void)speedChanged {
-    double v = self.speedSlider.value;
-    double ms = 30.0 * pow(166.6667, v);
-    ms = round(ms);
-    if (![ACEngine shared].humanize) ms = MAX(0.5, ms);
+    double v = self.slider.value;
+    double ms = round(50.0 * pow(20.0, v)); // 50 → 1000ms
     [ACEngine shared].intervalMs = ms;
-    [self updateSpeedLabel];
+    [self updateSpeed];
 }
-- (void)presetTapped:(UIButton *)s {
-    NSArray *vals = @[@30.0, @60.0, @120.0, @250.0, @500.0, @1000.0];
-    [ACEngine shared].intervalMs = [vals[s.tag - 200] doubleValue];
-    [self updateSpeedLabel];
+- (void)preset:(UIButton *)s {
+    NSArray *vals = @[@50.0, @100.0, @150.0, @300.0, @500.0, @1000.0];
+    [ACEngine shared].intervalMs = [vals[s.tag-200] doubleValue];
+    [self updateSpeed];
 }
-- (void)updateSpeedLabel {
+- (void)updateSpeed {
     double ms = [ACEngine shared].intervalMs;
-    self.speedLabel.text = [NSString stringWithFormat:@"Tốc độ: %.0f ms (%.1f Hz)", ms, 1000.0/ms];
+    self.speedLabel.text = [NSString stringWithFormat:@"Tốc độ Spin: %.0f ms", ms];
 }
-- (void)modeChanged { [ACEngine shared].simultaneousMode = (self.modeSeg.selectedSegmentIndex == 1); }
-- (void)methodChanged {
-    [ACEngine shared].mode = (self.methodSeg.selectedSegmentIndex == 1) ? ACDispatchModeIOHID : ACDispatchModeUIKit;
+- (void)humanChanged { [ACEngine shared].humanize = self.humanSw.isOn; }
+- (void)spinChanged {
+    if (self.spinSw.isOn) [[ACEngine shared] start];
+    else [[ACEngine shared] stop];
 }
-- (void)humanChanged { [ACEngine shared].humanize = self.humanSwitch.isOn; [self updateSpeedLabel]; }
-
-- (void)raidChanged {
-    if (self.raidSwitch.isOn) [[ACAutoRaid shared] startMonitoring];
-    else [[ACAutoRaid shared] stopMonitoring];
+- (void)battleChanged {
+    if (self.battleSw.isOn) [[ACAutoBattle shared] start];
+    else [[ACAutoBattle shared] stop];
 }
-
 - (void)testClick {
-    [ACEngine shared].mode = (self.methodSeg.selectedSegmentIndex == 1) ? ACDispatchModeIOHID : ACDispatchModeUIKit;
-    if ([ACEngine shared].points.count == 0) return;
-    dispatch_async(dispatch_get_global_queue(0, 0), ^{
-        [[ACEngine shared] performOneClick:[ACEngine shared].points.firstObject.position];
+    CGPoint p = CGPointMake(UIScreen.mainScreen.bounds.size.width*0.5,
+                            UIScreen.mainScreen.bounds.size.height*0.88);
+    dispatch_async(dispatch_get_global_queue(0,0), ^{
+        doClick(p, 100);
     });
 }
-
-- (void)toggleAuto {
-    ACEngine *e = [ACEngine shared];
-    if (e.isRunning) {
-        [e stop];
-        [self.actionBtn setTitle:@"QUAY (BẬT AUTO)" forState:UIControlStateNormal];
-        self.actionBtn.backgroundColor = C_QUAY;
-    } else {
-        if (e.points.count == 0) return;
-        e.mode = (self.methodSeg.selectedSegmentIndex == 1) ? ACDispatchModeIOHID : ACDispatchModeUIKit;
-        [e start];
-        [self.actionBtn setTitle:@"ĐANG CHẠY - BẤM DỪNG" forState:UIControlStateNormal];
-        self.actionBtn.backgroundColor = C_GREEN;
-    }
-    [self refresh];
-}
-
-- (void)refresh {
-    ACEngine *e = [ACEngine shared];
-    NSString *modeStr = e.mode == ACDispatchModeUIKit ? @"UIKit" : @"IOHID";
-    NSString *hStr = e.humanize ? @"Human" : @"Fast";
-    self.statusLabel.text = [NSString stringWithFormat:@"%@ | %@ | %@ | %llu",
-        e.isRunning ? @"● ĐANG CHẠY" : @"○ ĐÃ DỪNG", modeStr, hStr, e.totalClicks];
-    self.statusLabel.textColor = e.isRunning ? C_GREEN : C_TEXT;
-
-    ACAutoRaid *r = [ACAutoRaid shared];
-    if (r.enabled) {
-        NSString *ph = @"Idle";
-        switch (r.phase) {
-            case ACBattlePhaseSmashing: ph = @"SMASH"; break;
-            case ACBattlePhaseDigging: ph = @"DIG"; break;
-            default: ph = @"Idle"; break;
-        }
-        self.raidStatusLabel.text = [NSString stringWithFormat:@"Raid: ON | %@ | A:%ld R:%ld OK:%ld",
-            ph, (long)r.attacksDone, (long)r.raidsDone, (long)r.oksDone];
-        self.raidStatusLabel.textColor = (r.phase == ACBattlePhaseIdle) ? C_GREEN : C_QUAY;
-    } else {
-        self.raidStatusLabel.text = @"Raid: OFF";
-        self.raidStatusLabel.textColor = C_TEXT;
-    }
-}
-
-- (void)reloadPoints {
-    for (UIView *v in self.pointsScroll.subviews) [v removeFromSuperview];
-    ACEngine *e = [ACEngine shared];
-    CGFloat y = 6;
-    for (int i = 0; i < e.points.count; i++) {
-        ACPoint *p = e.points[i];
-        UIView *row = [[UIView alloc] initWithFrame:CGRectMake(6, y, self.pointsScroll.bounds.size.width - 12, 36)];
-        row.backgroundColor = C_CARD; row.layer.cornerRadius = 8;
-        row.layer.borderWidth = 1.5;
-        row.layer.borderColor = [UIColor colorWithRed:0.76 green:0.58 blue:0.38 alpha:1].CGColor;
-        [self.pointsScroll addSubview:row];
-
-        UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(8,0,row.bounds.size.width-100,36)];
-        l.text = [NSString stringWithFormat:@"#%d  (%.0f, %.0f)", i+1, p.position.x, p.position.y];
-        l.textColor = C_TEXT; l.font = [UIFont boldSystemFontOfSize:12];
-        [row addSubview:l];
-
-        UIButton *tg = [UIButton buttonWithType:UIButtonTypeCustom];
-        tg.frame = CGRectMake(row.bounds.size.width-88,5,40,26);
-        tg.backgroundColor = p.enabled ? C_GREEN : [UIColor grayColor];
-        tg.layer.cornerRadius = 6;
-        [tg setTitle:p.enabled ? @"ON" : @"OFF" forState:UIControlStateNormal];
-        tg.titleLabel.font = [UIFont boldSystemFontOfSize:11];
-        tg.tag = i;
-        [tg addTarget:self action:@selector(rowToggle:) forControlEvents:UIControlEventTouchUpInside];
-        [row addSubview:tg];
-
-        UIButton *dl = [UIButton buttonWithType:UIButtonTypeCustom];
-        dl.frame = CGRectMake(row.bounds.size.width-42,5,34,26);
-        dl.backgroundColor = C_QUAY; dl.layer.cornerRadius = 6;
-        [dl setTitle:@"✕" forState:UIControlStateNormal];
-        dl.titleLabel.font = [UIFont boldSystemFontOfSize:12];
-        dl.tag = i;
-        [dl addTarget:self action:@selector(rowDelete:) forControlEvents:UIControlEventTouchUpInside];
-        [row addSubview:dl];
-
-        y += 40;
-    }
-    self.pointsScroll.contentSize = CGSizeMake(self.pointsScroll.bounds.size.width, MAX(y, self.pointsScroll.bounds.size.height));
-}
-- (void)rowToggle:(UIButton *)s { [[ACEngine shared] togglePointAtIndex:s.tag]; [self reloadPoints]; }
-- (void)rowDelete:(UIButton *)s { [[ACEngine shared] removePointAtIndex:s.tag]; [self reloadPoints]; }
-- (void)clearAll { [[ACEngine shared] clearPoints]; [self reloadPoints]; }
-
+- (void)clearPts { [[ACEngine shared] clearPoints]; }
 - (void)startCapture {
     self.panel.hidden = YES;
-    self.captureView = [[UIView alloc] initWithFrame:self.window.bounds];
-    self.captureView.backgroundColor = [UIColor colorWithRed:0 green:0.2 blue:0.4 alpha:0.35];
-    [self.captureView addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(captureTap:)]];
+    self.capture = [[UIView alloc] initWithFrame:self.win.bounds];
+    self.capture.backgroundColor = [UIColor colorWithRed:0 green:0.2 blue:0.4 alpha:0.35];
+    [self.capture addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(captureTap:)]];
     UILabel *h = [[UILabel alloc] initWithFrame:CGRectMake(20, UIScreen.mainScreen.bounds.size.height/2-40, UIScreen.mainScreen.bounds.size.width-40, 80)];
     h.numberOfLines = 2; h.textAlignment = NSTextAlignmentCenter;
-    h.text = @"CHẠM VÀO VỊ TRÍ MUỐN CLICK";
+    h.text = @"CHẠM VÀO NÚT SPIN";
     h.textColor = C_GOLD; h.font = [UIFont boldSystemFontOfSize:18];
     h.backgroundColor = [UIColor colorWithWhite:0 alpha:0.65];
     h.layer.cornerRadius = 14; h.layer.masksToBounds = YES;
-    [self.captureView addSubview:h];
-    [self.window.rootViewController.view addSubview:self.captureView];
+    [self.capture addSubview:h];
+    [self.win.rootViewController.view addSubview:self.capture];
 }
 - (void)captureTap:(UITapGestureRecognizer *)t {
-    CGPoint pt = [t locationInView:self.window];
-    [[ACEngine shared] addPoint:pt];
-    [self.captureView removeFromSuperview];
-    self.captureView = nil;
+    CGPoint p = [t locationInView:self.win];
+    [[ACEngine shared] addPoint:p];
+    [self.capture removeFromSuperview];
+    self.capture = nil;
     self.panel.hidden = NO;
-    [self reloadPoints];
+}
+- (void)refresh {
+    ACEngine *e = [ACEngine shared];
+    self.status.text = [NSString stringWithFormat:@"%@ | Spin clicks: %llu | Points: %lu",
+        e.isRunning ? @"● SPIN ON" : @"○ SPIN OFF", e.totalClicks, (unsigned long)e.points.count];
+    self.status.textColor = e.isRunning ? C_GREEN : C_TEXT;
+    ACAutoBattle *b = [ACAutoBattle shared];
+    self.battleStatus.text = [NSString stringWithFormat:@"Battle: %@ | %@",
+        b.enabled ? @"ON" : @"OFF", b.lastStatus ?: @"idle"];
+    self.battleStatus.textColor = b.enabled ? C_QUAY : C_TEXT;
+    UILabel *info = [self.panel viewWithTag:999];
+    if (info) {
+        info.text = [NSString stringWithFormat:
+            @"HƯỚNG DẪN:\n1. '+ Điểm Spin' → chạm nút SPIN\n2. Bật Auto Spin → tool tự quay\n3. Bật Auto Attack/Raid → tự đập\n   khi thấy vòng ngắm đỏ và bấm OK\n\nĐang phát hiện: %ld vòng ngắm\nĐã click target: %ld | OK: %ld",
+            (long)b.targetsSeen, (long)b.clickedCount, (long)b.okClicks];
+    }
 }
 @end
 
