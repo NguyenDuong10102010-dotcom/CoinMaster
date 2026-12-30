@@ -13,7 +13,7 @@ jobs:
       - name: Build dylib
         run: |
           xcrun -sdk iphoneos clang \
-            -arch arm64 -arch arm64e \
+            -arch arm64 \
             -miphoneos-version-min=14.0 \
             -dynamiclib -fobjc-arc -O2 -w \
             -framework Foundation -framework UIKit -framework QuartzCore \
